@@ -1,4 +1,5 @@
 #include "storage/mysql_predicate_analyzer.hpp"
+#include "mysql_filter_pushdown.hpp"
 #include "mysql_utils.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
@@ -76,76 +77,11 @@ string PredicateAnalyzer::CreateConjunction(const vector<string> &predicates, co
 }
 
 string PredicateAnalyzer::TransformFilterToMySQL(const string &column_name, TableFilter &filter) const {
-	string col_escaped = MySQLUtils::WriteIdentifier(column_name);
-
-	switch (filter.filter_type) {
-	case TableFilterType::IS_NULL:
-		return col_escaped + " IS NULL";
-	case TableFilterType::IS_NOT_NULL:
-		return col_escaped + " IS NOT NULL";
-	case TableFilterType::CONJUNCTION_AND: {
-		auto &conjunction = filter.Cast<ConjunctionAndFilter>();
-		vector<string> child_predicates;
-		for (const auto &child : conjunction.child_filters) {
-			auto pred = TransformFilterToMySQL(column_name, *child);
-			if (pred.empty()) {
-				return "";
-			}
-			child_predicates.push_back(pred);
-		}
-		return CreateConjunction(child_predicates, "AND");
-	}
-	case TableFilterType::CONJUNCTION_OR: {
-		auto &conjunction = filter.Cast<ConjunctionOrFilter>();
-		vector<string> child_predicates;
-		for (const auto &child : conjunction.child_filters) {
-			auto pred = TransformFilterToMySQL(column_name, *child);
-			if (pred.empty()) {
-				return "";
-			}
-			child_predicates.push_back(pred);
-		}
-		return CreateConjunction(child_predicates, "OR");
-	}
-	case TableFilterType::CONSTANT_COMPARISON: {
-		auto &constant_filter = filter.Cast<ConstantFilter>();
-		string constant_string;
-		if (!MySQLUtils::TryTransformConstant(constant_filter.constant, constant_string)) {
-			return "";
-		}
-		auto operator_string = TransformComparisonOperator(constant_filter.comparison_type);
-		if (operator_string.empty()) {
-			return "";
-		}
-		return StringUtil::Format("%s %s %s", col_escaped, operator_string, constant_string);
-	}
-	case TableFilterType::OPTIONAL_FILTER: {
-		auto &optional_filter = filter.Cast<OptionalFilter>();
-		return TransformFilterToMySQL(column_name, *optional_filter.child_filter);
-	}
-	case TableFilterType::IN_FILTER: {
-		auto &in_filter = filter.Cast<InFilter>();
-		if (in_filter.values.empty()) {
-			return "";
-		}
-		string in_list;
-		for (const auto &val : in_filter.values) {
-			string constant_string;
-			if (!MySQLUtils::TryTransformConstant(val, constant_string)) {
-				return "";
-			}
-			if (!in_list.empty()) {
-				in_list += ", ";
-			}
-			in_list += constant_string;
-		}
-		return col_escaped + " IN (" + in_list + ")";
-	}
-	case TableFilterType::DYNAMIC_FILTER:
-		return "";
-	default:
+	string out;
+	if (!MySQLFilterPushdown::TryTransformFilter(MySQLUtils::WriteIdentifier(column_name), filter, out)) {
 		return "";
 	}
+	return out;
 }
 
 double PredicateAnalyzer::EstimateFilterSelectivity(const string &column_name, TableFilter &filter) {
@@ -372,6 +308,13 @@ FilterAnalysisResult PredicateAnalyzer::AnalyzeFilters(const vector<column_t> &c
 		}
 		string column_name = names[actual_col_idx];
 		auto &filter = *entry.second;
+		string probe_sql;
+		if (MySQLFilterPushdown::TryTransformFilter(MySQLUtils::WriteIdentifier(column_name), filter, probe_sql) &&
+		    probe_sql.empty()) {
+			// Purely optional/dynamic hint (e.g. TopN dynamic filter); omit so cost model
+			// does not demote mandatory filters to local execution.
+			continue;
+		}
 
 		auto analysis = AnalyzeFilter(column_name, filter);
 		analysis.column_index = col_idx;

@@ -328,13 +328,16 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 		string where_clause;
 		for (auto &entry : get.table_filters.filters) {
 			auto table_col_idx = entry.first;
-			if (table_col_idx >= bind_data.names.size()) {
+			if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID || table_col_idx >= bind_data.names.size()) {
 				return false;
 			}
 			auto column_name = MySQLUtils::WriteIdentifier(bind_data.names[table_col_idx]);
-			auto new_filter = MySQLFilterPushdown::TransformFilter(column_name, *entry.second);
-			if (new_filter.empty()) {
+			string new_filter;
+			if (!MySQLFilterPushdown::TryTransformFilter(column_name, *entry.second, new_filter)) {
 				return false;
+			}
+			if (new_filter.empty()) {
+				continue;
 			}
 			if (!where_clause.empty()) {
 				where_clause += " AND ";
@@ -654,6 +657,21 @@ static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &
 	}
 }
 
+static bool CanPushAllMySQLFilters(LogicalGet &get, const MySQLBindData &bind_data) {
+	for (auto &entry : get.table_filters.filters) {
+		auto table_col_idx = entry.first;
+		if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID || table_col_idx >= bind_data.names.size()) {
+			return false;
+		}
+		string predicate;
+		if (!MySQLFilterPushdown::TryTransformFilter(MySQLUtils::WriteIdentifier(bind_data.names[table_col_idx]),
+		                                             *entry.second, predicate)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator> &op) {
 	Value order_enabled_val;
 	if (context.TryGetCurrentSetting("mysql_order_pushdown_enabled", order_enabled_val)) {
@@ -669,7 +687,8 @@ void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator>
 		auto &topn = op->Cast<LogicalTopN>();
 		LogicalGet *get = nullptr;
 		MySQLBindData *bind_data = nullptr;
-		if (FindMySQLGet(*op->children[0], get, bind_data)) {
+		if (FindMySQLGet(*op->children[0], get, bind_data) && bind_data->limit.empty() &&
+		    bind_data->order_by_clause.empty() && CanPushAllMySQLFilters(*get, *bind_data)) {
 			string order_clause;
 			if (TryBuildOrderByClause(topn.orders, *op->children[0], *get, *bind_data, order_clause)) {
 				bind_data->order_by_clause = order_clause;
@@ -690,7 +709,8 @@ void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator>
 		auto &order = op->Cast<LogicalOrder>();
 		LogicalGet *get = nullptr;
 		MySQLBindData *bind_data = nullptr;
-		if (FindMySQLGet(*op->children[0], get, bind_data)) {
+		if (FindMySQLGet(*op->children[0], get, bind_data) && bind_data->order_by_clause.empty() &&
+		    bind_data->limit.empty()) {
 			string order_clause;
 			if (TryBuildOrderByClause(order.orders, *op->children[0], *get, *bind_data, order_clause)) {
 				bind_data->order_by_clause = order_clause;
@@ -713,10 +733,12 @@ void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator>
 			child = *child.get().children[0];
 		}
 		if (child.get().type != LogicalOperatorType::LOGICAL_GET) {
+			OptimizeOrderByAndLimit(context, op->children[0]);
 			return;
 		}
 		auto &get = child.get().Cast<LogicalGet>();
 		if (!MySQLCatalog::IsMySQLScan(get.function.name)) {
+			OptimizeOrderByAndLimit(context, op->children[0]);
 			return;
 		}
 		switch (limit.limit_val.Type()) {
@@ -724,6 +746,7 @@ void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator>
 		case LimitNodeType::UNSET:
 			break;
 		default:
+			OptimizeOrderByAndLimit(context, op->children[0]);
 			return;
 		}
 		switch (limit.offset_val.Type()) {
@@ -731,15 +754,18 @@ void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator>
 		case LimitNodeType::UNSET:
 			break;
 		default:
+			OptimizeOrderByAndLimit(context, op->children[0]);
 			return;
 		}
 		auto &bind_data = get.bind_data->Cast<MySQLBindData>();
-		if (!bind_data.limit.empty()) {
+		if (!bind_data.limit.empty() || !CanPushAllMySQLFilters(get, bind_data)) {
+			OptimizeOrderByAndLimit(context, op->children[0]);
 			return;
 		}
 		bool has_limit = (limit.limit_val.Type() != LimitNodeType::UNSET);
 		bool has_offset = (limit.offset_val.Type() != LimitNodeType::UNSET);
 		if (!has_limit && has_offset) {
+			OptimizeOrderByAndLimit(context, op->children[0]);
 			return;
 		}
 		if (has_limit) {
