@@ -595,6 +595,18 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 			error = "0A000";
 			throw IOException("DDL enforced CHECK is unavailable");
 		}
+		bool has_desc_key = false;
+		for (const auto &ord : d.intent.key_orders) {
+			if (ord == "desc") {
+				has_desc_key = true;
+				break;
+			}
+		}
+		if ((d.intent.action == "create_index" || d.intent.action == "create_unique_index") && has_desc_key &&
+		    (mariadb ? !VersionAtLeast(version, 10, 8, 0) : !VersionAtLeast(version, 8, 0, 1))) {
+			error = "0A000";
+			throw IOException("DDL descending index key is unavailable on this server version");
+		}
 		if (Scalar(raw, "SELECT CAST(@@read_only AS CHAR)") != "0" || SessionReadOnly(raw) != "0") {
 			error = "25006";
 			throw IOException("DDL source read only");

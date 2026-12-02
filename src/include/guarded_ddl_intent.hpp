@@ -13,6 +13,18 @@ struct DDLColumnSpec {
 	bool not_null = false;
 	string default_kind, default_value;
 	bool primary_key = false;
+	bool identity = false;
+};
+
+struct DDLUniqueSpec {
+	string name;
+	vector<string> keys;
+};
+
+struct DDLCheckNode {
+	string kind, column_name, op, value_kind;
+	vector<string> values;
+	vector<int32_t> children;
 };
 
 struct GuardedDDLIntent {
@@ -26,6 +38,10 @@ struct GuardedDDLIntent {
 	bool conditional = false;
 	string primary_key_name;
 	vector<string> primary_key_keys;
+	vector<string> key_orders;
+	vector<DDLUniqueSpec> unique_constraints;
+	string fk_on_delete, fk_on_update;
+	vector<DDLCheckNode> check_nodes;
 	static GuardedDDLIntent BindV4(const vector<Value> &input, bool mysql);
 	static GuardedDDLIntent BindV6(const vector<Value> &input, bool mysql);
 	static string ColumnTypeV6(const string &type, int32_t length, int32_t precision, int32_t scale, bool mysql);
