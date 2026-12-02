@@ -9,6 +9,7 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "mysql_filter_pushdown.hpp"
 #include "mysql_scanner.hpp"
 #include "storage/federation/cost_model.hpp"
@@ -56,7 +57,7 @@ static bool TraceColumnToGet(Expression &expr, LogicalOperator &child, LogicalGe
 		if (binding.table_index != proj.table_index) {
 			break;
 		}
-		if (binding.column_index >= proj.expressions.size()) {
+		if (current.get().children.empty() || binding.column_index >= proj.expressions.size()) {
 			return false;
 		}
 		auto &proj_expr = *proj.expressions[binding.column_index];
@@ -79,7 +80,7 @@ static bool TraceColumnToGet(Expression &expr, LogicalOperator &child, LogicalGe
 		return false;
 	}
 	auto &col_index = column_ids[binding.column_index];
-	if (col_index.IsRowIdColumn()) {
+	if (col_index.IsVirtualColumn() || col_index.IsRowIdColumn()) {
 		return false;
 	}
 
@@ -160,8 +161,39 @@ static bool FindMySQLGet(LogicalOperator &start, LogicalGet *&get_out, MySQLBind
 
 static const unordered_set<string> PUSHABLE_AGGREGATES = {"count_star", "count", "sum", "avg", "min", "max"};
 
+static bool HasSafeIntermediateProjections(LogicalOperator &start) {
+	reference<LogicalOperator> current = start;
+	while (current.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		if (current.get().children.empty()) {
+			return false;
+		}
+		auto &proj = current.get().Cast<LogicalProjection>();
+		for (auto &expr : proj.expressions) {
+			if (expr->IsVolatile() || expr->CanThrow()) {
+				return false;
+			}
+		}
+		current = *current.get().children[0];
+	}
+	return current.get().type == LogicalOperatorType::LOGICAL_GET;
+}
+
+static unique_ptr<LogicalOperator> ExtractMySQLGet(unique_ptr<LogicalOperator> &start) {
+	unique_ptr<LogicalOperator> *current = &start;
+	while ((*current)->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		D_ASSERT(!(*current)->children.empty());
+		current = &(*current)->children[0];
+	}
+	D_ASSERT((*current)->type == LogicalOperatorType::LOGICAL_GET);
+	return std::move(*current);
+}
+
 static bool CanPushAggregate(LogicalAggregate &aggr) {
-	if (aggr.grouping_sets.size() > 1) {
+	if (aggr.groups.empty() && aggr.expressions.empty()) {
+		return false;
+	}
+	if (!aggr.grouping_sets.empty() &&
+	    (aggr.grouping_sets.size() > 1 || aggr.grouping_sets[0].size() != aggr.groups.size())) {
 		return false;
 	}
 	if (!aggr.grouping_functions.empty()) {
@@ -169,6 +201,9 @@ static bool CanPushAggregate(LogicalAggregate &aggr) {
 	}
 	for (auto &group : aggr.groups) {
 		if (group->expression_class != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		if (group->Cast<BoundColumnRefExpression>().depth > 0) {
 			return false;
 		}
 	}
@@ -189,11 +224,18 @@ static bool CanPushAggregate(LogicalAggregate &aggr) {
 		if (PUSHABLE_AGGREGATES.find(agg_expr.function.name) == PUSHABLE_AGGREGATES.end()) {
 			return false;
 		}
-		if (agg_expr.function.name != "count_star") {
+		if (agg_expr.function.name == "count_star") {
+			if (!agg_expr.children.empty()) {
+				return false;
+			}
+		} else {
 			if (agg_expr.children.size() != 1) {
 				return false;
 			}
 			if (agg_expr.children[0]->expression_class != ExpressionClass::BOUND_COLUMN_REF) {
+				return false;
+			}
+			if (agg_expr.children[0]->Cast<BoundColumnRefExpression>().depth > 0) {
 				return false;
 			}
 		}
@@ -209,7 +251,7 @@ static bool TraceBindingToMySQLColumn(ColumnBinding binding, LogicalOperator &ch
 		if (binding.table_index != proj.table_index) {
 			break;
 		}
-		if (binding.column_index >= proj.expressions.size()) {
+		if (current.get().children.empty() || binding.column_index >= proj.expressions.size()) {
 			return false;
 		}
 		auto &proj_expr = *proj.expressions[binding.column_index];
@@ -232,11 +274,11 @@ static bool TraceBindingToMySQLColumn(ColumnBinding binding, LogicalOperator &ch
 		return false;
 	}
 	auto &col_index = column_ids[binding.column_index];
-	if (col_index.IsRowIdColumn()) {
+	if (col_index.IsVirtualColumn() || col_index.IsRowIdColumn() || col_index.HasType()) {
 		return false;
 	}
 	auto actual_col_idx = col_index.GetPrimaryIndex();
-	if (actual_col_idx >= bind_data.names.size()) {
+	if (actual_col_idx >= bind_data.names.size() || actual_col_idx >= bind_data.types.size()) {
 		return false;
 	}
 	col_name = bind_data.names[actual_col_idx];
@@ -246,7 +288,10 @@ static bool TraceBindingToMySQLColumn(ColumnBinding binding, LogicalOperator &ch
 
 static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &aggr_child, LogicalGet &get,
                                     MySQLBindData &bind_data) {
-	if (!CanPushAggregate(aggr)) {
+	if (bind_data.has_aggregate_pushdown || !bind_data.limit.empty() || !bind_data.order_by_clause.empty()) {
+		return false;
+	}
+	if (!CanPushAggregate(aggr) || !HasSafeIntermediateProjections(aggr_child)) {
 		return false;
 	}
 
@@ -254,6 +299,10 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 	vector<string> group_names;
 	vector<LogicalType> new_types;
 	vector<string> new_names;
+	unordered_set<string> used_names_lower;
+	for (const auto &name : bind_data.names) {
+		used_names_lower.insert(StringUtil::Lower(name));
+	}
 
 	for (auto &group : aggr.groups) {
 		auto &col_ref = group->Cast<BoundColumnRefExpression>();
@@ -262,19 +311,27 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 		if (!TraceBindingToMySQLColumn(col_ref.binding, aggr_child, get, bind_data, col_name, col_type)) {
 			return false;
 		}
+		if (col_type != col_ref.return_type) {
+			return false;
+		}
 		string quoted = MySQLUtils::WriteIdentifier(col_name);
 		select_fragments.push_back(quoted);
 		group_names.push_back(quoted);
 		new_types.push_back(col_type);
 		new_names.push_back(col_name);
+		used_names_lower.insert(StringUtil::Lower(col_name));
 	}
 
 	idx_t agg_idx = 0;
 	for (auto &expr : aggr.expressions) {
 		auto &agg_expr = expr->Cast<BoundAggregateExpression>();
-		string fragment;
-		string alias = "_agg_" + to_string(agg_idx);
+		string alias = "_agg_" + to_string(agg_idx++);
+		while (used_names_lower.count(StringUtil::Lower(alias)) > 0) {
+			alias = "_agg_" + to_string(agg_idx++);
+		}
+		used_names_lower.insert(StringUtil::Lower(alias));
 
+		string fragment;
 		if (agg_expr.function.name == "count_star") {
 			fragment = "COUNT(*) AS " + MySQLUtils::WriteIdentifier(alias);
 		} else {
@@ -282,6 +339,9 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 			string col_name;
 			LogicalType col_type;
 			if (!TraceBindingToMySQLColumn(child_ref.binding, aggr_child, get, bind_data, col_name, col_type)) {
+				return false;
+			}
+			if (col_type != child_ref.return_type) {
 				return false;
 			}
 			string quoted_col = MySQLUtils::WriteIdentifier(col_name);
@@ -315,17 +375,14 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 		select_fragments.push_back(fragment);
 		new_types.push_back(agg_expr.return_type);
 		new_names.push_back(alias);
-		agg_idx++;
 	}
 
-	bind_data.aggregate_select_list = StringUtil::Join(select_fragments, ", ");
-
-	if (!group_names.empty()) {
-		bind_data.group_by_clause = " GROUP BY " + StringUtil::Join(group_names, ", ");
+	if (select_fragments.empty()) {
+		return false;
 	}
 
+	string where_clause;
 	if (!get.table_filters.filters.empty()) {
-		string where_clause;
 		for (auto &entry : get.table_filters.filters) {
 			auto table_col_idx = entry.first;
 			if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID || table_col_idx >= bind_data.names.size()) {
@@ -344,15 +401,18 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 			}
 			where_clause += new_filter;
 		}
-		if (!where_clause.empty()) {
-			bind_data.aggregate_where_clause = where_clause;
-		}
 	}
 
-	get.returned_types = new_types;
-	get.names = new_names;
+	bind_data.aggregate_select_list = StringUtil::Join(select_fragments, ", ");
+	bind_data.group_by_clause =
+	    group_names.empty() ? string() : (" GROUP BY " + StringUtil::Join(group_names, ", "));
+	bind_data.aggregate_where_clause = std::move(where_clause);
+
+	get.returned_types = std::move(new_types);
+	get.names = std::move(new_names);
 	vector<ColumnIndex> new_column_ids;
-	for (idx_t i = 0; i < new_types.size(); i++) {
+	new_column_ids.reserve(get.returned_types.size());
+	for (idx_t i = 0; i < get.returned_types.size(); i++) {
 		new_column_ids.push_back(ColumnIndex(i));
 	}
 	get.SetColumnIds(std::move(new_column_ids));
@@ -369,66 +429,36 @@ struct AggregateRewriteInfo {
 	idx_t aggregate_index;
 	idx_t scan_table_index;
 	idx_t num_groups;
+	idx_t num_aggregates;
 };
 
-static void RewriteExpression(unique_ptr<Expression> &expr, AggregateRewriteInfo &info) {
-	if (expr->expression_class == ExpressionClass::BOUND_COLUMN_REF) {
-		auto &col_ref = expr->Cast<BoundColumnRefExpression>();
-		if (col_ref.depth > 0) {
-			return;
+static void ApplyAggregateBindingRewrites(LogicalOperator &plan, const vector<AggregateRewriteInfo> &rewrites) {
+	if (rewrites.empty()) {
+		return;
+	}
+	ColumnBindingReplacer replacer;
+	for (const auto &info : rewrites) {
+		for (idx_t g = 0; g < info.num_groups; g++) {
+			replacer.replacement_bindings.emplace_back(ColumnBinding(info.group_index, g),
+			                                           ColumnBinding(info.scan_table_index, g));
 		}
-		if (col_ref.binding.table_index == info.group_index) {
-			col_ref.binding.table_index = info.scan_table_index;
-		} else if (col_ref.binding.table_index == info.aggregate_index) {
-			col_ref.binding.table_index = info.scan_table_index;
-			col_ref.binding.column_index += info.num_groups;
+		for (idx_t a = 0; a < info.num_aggregates; a++) {
+			replacer.replacement_bindings.emplace_back(ColumnBinding(info.aggregate_index, a),
+			                                           ColumnBinding(info.scan_table_index, info.num_groups + a));
 		}
 	}
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](unique_ptr<Expression> &child) { RewriteExpression(child, info); });
+	replacer.VisitOperator(plan);
 }
 
-static void RewriteBindingsInOperator(LogicalOperator &op, AggregateRewriteInfo &info) {
-	for (auto &expr : op.expressions) {
-		RewriteExpression(expr, info);
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
-		auto &order = op.Cast<LogicalOrder>();
-		for (auto &node : order.orders) {
-			RewriteExpression(node.expression, info);
-		}
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
-		auto &topn = op.Cast<LogicalTopN>();
-		for (auto &node : topn.orders) {
-			RewriteExpression(node.expression, info);
-		}
-	}
-}
-
-static void RewriteBindingsInTree(LogicalOperator &op, AggregateRewriteInfo &info) {
-	RewriteBindingsInOperator(op, info);
-	for (auto &child : op.children) {
-		RewriteBindingsInTree(*child, info);
-	}
-}
-
-static void OptimizeAggregates(ClientContext &context, unique_ptr<LogicalOperator> &op,
-                               vector<AggregateRewriteInfo> &rewrites) {
-	Value agg_enabled_val;
-	if (context.TryGetCurrentSetting("mysql_aggregate_pushdown_enabled", agg_enabled_val)) {
-		if (!BooleanValue::Get(agg_enabled_val)) {
-			return;
-		}
-	}
-
-	for (idx_t i = 0; i < op->children.size(); i++) {
-		auto &child = op->children[i];
-		if (child->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-			auto &aggr = child->Cast<LogicalAggregate>();
-			LogicalGet *get = nullptr;
-			MySQLBindData *bind_data = nullptr;
-			if (!aggr.children.empty() && FindMySQLGet(*aggr.children[0], get, bind_data)) {
+static void OptimizeAggregates(ClientContext *context, unique_ptr<LogicalOperator> &op,
+                               vector<AggregateRewriteInfo> &rewrites, bool use_cost_model) {
+	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggr = op->Cast<LogicalAggregate>();
+		LogicalGet *get = nullptr;
+		MySQLBindData *bind_data = nullptr;
+		if (!aggr.children.empty() && FindMySQLGet(*aggr.children[0], get, bind_data)) {
+			bool should_push = true;
+			if (use_cost_model && context) {
 				auto &catalog = bind_data->table.ParentCatalog().Cast<MySQLCatalog>();
 				MySQLTableStats table_stats;
 				bool have_stats = catalog.GetStatsCache().GetTableStats(bind_data->table.schema.name,
@@ -451,10 +481,10 @@ static void OptimizeAggregates(ClientContext &context, unique_ptr<LogicalOperato
 					DefaultCostModel cost_model(cost_params);
 					cost_model.SetNetworkCalibration(catalog.GetConnectionPool().GetNetworkCalibration());
 					Value compression_aware_val, compression_ratio_val;
-					if (context.TryGetCurrentSetting("mysql_compression_aware_costs", compression_aware_val)) {
+					if (context->TryGetCurrentSetting("mysql_compression_aware_costs", compression_aware_val)) {
 						cost_model.SetCompressionAwareCosts(BooleanValue::Get(compression_aware_val));
 					}
-					if (context.TryGetCurrentSetting("mysql_compression_ratio", compression_ratio_val)) {
+					if (context->TryGetCurrentSetting("mysql_compression_ratio", compression_ratio_val)) {
 						cost_model.SetCompressionRatio(compression_ratio_val.GetValue<double>());
 					}
 
@@ -515,24 +545,29 @@ static void OptimizeAggregates(ClientContext &context, unique_ptr<LogicalOperato
 
 					if (!cost_model.ShouldPushAggregate(table_stats, columns, effective_row_count, num_groups,
 					                                    num_aggregates)) {
-						OptimizeAggregates(context, child, rewrites);
-						continue;
+						should_push = false;
 					}
 				}
+			}
 
-				if (TryPushAggregateToMySQL(aggr, *aggr.children[0], *get, *bind_data)) {
-					AggregateRewriteInfo info;
-					info.group_index = aggr.group_index;
-					info.aggregate_index = aggr.aggregate_index;
-					info.scan_table_index = get->table_index;
-					info.num_groups = aggr.groups.size();
-					rewrites.push_back(info);
-					op->children[i] = std::move(aggr.children[0]);
-					continue;
-				}
+			if (should_push && TryPushAggregateToMySQL(aggr, *aggr.children[0], *get, *bind_data)) {
+				AggregateRewriteInfo info;
+				info.group_index = aggr.group_index;
+				info.aggregate_index = aggr.aggregate_index;
+				info.scan_table_index = get->table_index;
+				info.num_groups = aggr.groups.size();
+				info.num_aggregates = aggr.expressions.size();
+				rewrites.push_back(info);
+				auto get_op = ExtractMySQLGet(aggr.children[0]);
+				get_op->ResolveOperatorTypes();
+				op = std::move(get_op);
+				return;
 			}
 		}
-		OptimizeAggregates(context, child, rewrites);
+	}
+
+	for (auto &child : op->children) {
+		OptimizeAggregates(context, child, rewrites, use_cost_model);
 	}
 }
 
@@ -672,9 +707,9 @@ static bool CanPushAllMySQLFilters(LogicalGet &get, const MySQLBindData &bind_da
 	return true;
 }
 
-void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator> &op) {
 	Value order_enabled_val;
-	if (context.TryGetCurrentSetting("mysql_order_pushdown_enabled", order_enabled_val)) {
+	if (context && context->TryGetCurrentSetting("mysql_order_pushdown_enabled", order_enabled_val)) {
 		if (!BooleanValue::Get(order_enabled_val)) {
 			for (auto &child : op->children) {
 				OptimizeOrderByAndLimit(context, child);
@@ -710,7 +745,7 @@ void OptimizeOrderByAndLimit(ClientContext &context, unique_ptr<LogicalOperator>
 		LogicalGet *get = nullptr;
 		MySQLBindData *bind_data = nullptr;
 		if (FindMySQLGet(*op->children[0], get, bind_data) && bind_data->order_by_clause.empty() &&
-		    bind_data->limit.empty()) {
+		    bind_data->limit.empty() && !(bind_data->has_aggregate_pushdown && !order.projection_map.empty())) {
 			string order_clause;
 			if (TryBuildOrderByClause(order.orders, *op->children[0], *get, *bind_data, order_clause)) {
 				bind_data->order_by_clause = order_clause;
@@ -802,13 +837,28 @@ void MySQLOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<Logical
 		}
 	}
 
-	vector<AggregateRewriteInfo> rewrites;
-	OptimizeAggregates(input.context, plan, rewrites);
-	for (auto &info : rewrites) {
-		RewriteBindingsInTree(*plan, info);
+	bool aggregate_pushdown_enabled = true;
+	Value agg_enabled_val;
+	if (input.context.TryGetCurrentSetting("mysql_aggregate_pushdown_enabled", agg_enabled_val)) {
+		aggregate_pushdown_enabled = BooleanValue::Get(agg_enabled_val);
+	}
+	if (aggregate_pushdown_enabled) {
+		vector<AggregateRewriteInfo> rewrites;
+		OptimizeAggregates(&input.context, plan, rewrites, true);
+		ApplyAggregateBindingRewrites(*plan, rewrites);
 	}
 
-	OptimizeOrderByAndLimit(input.context, plan);
+	OptimizeOrderByAndLimit(&input.context, plan);
+}
+
+void MySQLOptimizer::OptimizeAggregatesWithoutCostModel(unique_ptr<LogicalOperator> &plan) {
+	if (!plan) {
+		return;
+	}
+	vector<AggregateRewriteInfo> rewrites;
+	OptimizeAggregates(nullptr, plan, rewrites, false);
+	ApplyAggregateBindingRewrites(*plan, rewrites);
+	OptimizeOrderByAndLimit(nullptr, plan);
 }
 
 } // namespace duckdb

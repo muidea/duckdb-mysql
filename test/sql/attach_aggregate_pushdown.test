@@ -107,6 +107,30 @@ A	95
 B	55
 C	30
 
+# Subquery projection aggregate pushdown (no-op casts & reordered projections)
+
+query IIIIII
+SELECT SUM(val_i), AVG(val_i), COUNT(name_v), COUNT(*), COUNT(1), MIN(val_i)
+FROM (SELECT id::int AS id, name::varchar AS name_v, category::varchar AS category, val::int AS val_i FROM s1.agg_test) sub;
+----
+180	22.5	10	10	10	5
+
+query II
+SELECT MIN(val_i), MAX(val_i)
+FROM (SELECT id::int AS id, name::varchar AS name_v, val::int AS val_i FROM s1.agg_test) sub;
+----
+5	40
+
+query II
+SELECT category_v, SUM(val_i)
+FROM (SELECT category::varchar AS category_v, val::int AS val_i FROM s1.agg_test) sub
+GROUP BY category_v
+ORDER BY category_v;
+----
+A	95
+B	55
+C	30
+
 # Cleanup
 
 statement ok

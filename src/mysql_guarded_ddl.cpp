@@ -909,6 +909,10 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 				error = "2BP01";
 			} else if (code == 1138) {
 				error = "23502";
+			} else if (code == 1170) {
+				error = "0A000";
+			} else if (code == 1071) {
+				error = "54000";
 			} else if (code == 1205 || code == 3572) {
 				error = "55P03";
 			} else if (code == 1213) {
@@ -919,7 +923,9 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 			case 1054:
 			case 1064:
 			case 1067:
+			case 1071:
 			case 1101:
+			case 1170:
 			case 1171:
 			case 1292:
 			case 1364:

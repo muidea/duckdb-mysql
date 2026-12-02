@@ -32,6 +32,7 @@ struct OwnedMySQLConnection {
 	}
 
 	~OwnedMySQLConnection() {
+		lock_guard<mutex> l(connection_lock);
 		if (!connection) {
 			return;
 		}
@@ -46,6 +47,7 @@ struct OwnedMySQLConnection {
 		return mysql_thread_id(connection);
 	}
 
+	mutex connection_lock;
 	MYSQL *connection;
 };
 
@@ -93,14 +95,15 @@ public:
 	static bool DebugPrintQueries();
 
 	void SetTypeConfig(MySQLTypeConfig new_config) {
+		lock_guard<mutex> l(query_lock);
 		type_config = std::move(new_config);
 	}
 
 private:
 	unique_ptr<MySQLResult> QueryInternal(const string &query, const vector<Value> &params,
 	                                      MySQLResultStreaming streaming, MySQLConnectorInterface con_interface);
-	idx_t MySQLExecute(MYSQL_STMT *stmt, const string &query, const vector<Value> &params, bool streaming,
-	                   bool prepared = false);
+	idx_t MySQLExecuteLocked(MYSQL_STMT *stmt, const string &query, const vector<Value> &params, bool streaming,
+	                         bool prepared = false);
 
 	mutex query_lock;
 	shared_ptr<OwnedMySQLConnection> connection;

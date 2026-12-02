@@ -30,10 +30,12 @@ MySQLTransaction::MySQLTransaction(MySQLCatalog &mysql_catalog, TransactionManag
 MySQLTransaction::~MySQLTransaction() = default;
 
 void MySQLTransaction::Start() {
+	lock_guard<mutex> l(transaction_lock);
 	transaction_state = MySQLTransactionState::TRANSACTION_NOT_YET_STARTED;
 }
 
 void MySQLTransaction::Commit() {
+	lock_guard<mutex> l(transaction_lock);
 	if (transactions_enabled && transaction_state == MySQLTransactionState::TRANSACTION_STARTED) {
 		transaction_state = MySQLTransactionState::TRANSACTION_FINISHED;
 		try {
@@ -46,6 +48,7 @@ void MySQLTransaction::Commit() {
 }
 
 void MySQLTransaction::Rollback() {
+	lock_guard<mutex> l(transaction_lock);
 	if (transactions_enabled && transaction_state == MySQLTransactionState::TRANSACTION_STARTED) {
 		transaction_state = MySQLTransactionState::TRANSACTION_FINISHED;
 		try {
@@ -65,6 +68,7 @@ void MySQLTransaction::EnsureConnection() {
 }
 
 MySQLConnection &MySQLTransaction::GetConnection() {
+	lock_guard<mutex> l(transaction_lock);
 	EnsureConnection();
 
 	auto ctx = context.lock();
@@ -73,13 +77,13 @@ MySQLConnection &MySQLTransaction::GetConnection() {
 	}
 
 	if (transactions_enabled && transaction_state == MySQLTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		transaction_state = MySQLTransactionState::TRANSACTION_STARTED;
 		string query = "START TRANSACTION";
 		if (access_mode == AccessMode::READ_ONLY) {
 			query += " READ ONLY";
 		}
 		try {
 			pooled_connection.GetConnection().Execute(query);
+			transaction_state = MySQLTransactionState::TRANSACTION_STARTED;
 		} catch (...) {
 			pooled_connection.Invalidate();
 			throw;
@@ -89,6 +93,7 @@ MySQLConnection &MySQLTransaction::GetConnection() {
 }
 
 unique_ptr<MySQLResultReader> MySQLTransaction::Query(const string &query) {
+	lock_guard<mutex> l(transaction_lock);
 	EnsureConnection();
 	auto &con = pooled_connection.GetConnection();
 	auto ctx = context.lock();
@@ -104,13 +109,13 @@ unique_ptr<MySQLResultReader> MySQLTransaction::Query(const string &query) {
 	};
 
 	if (transactions_enabled && transaction_state == MySQLTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		transaction_state = MySQLTransactionState::TRANSACTION_STARTED;
 		string transaction_start = "START TRANSACTION";
 		if (access_mode == AccessMode::READ_ONLY) {
 			transaction_start += " READ ONLY";
 		}
 		try {
 			con.Execute(transaction_start);
+			transaction_state = MySQLTransactionState::TRANSACTION_STARTED;
 			return run_query();
 		} catch (...) {
 			pooled_connection.Invalidate();

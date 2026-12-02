@@ -278,6 +278,38 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV6(const vector<Value> &input, boo
 		auto n = std::strtoll(s.c_str(), &end, 10);
 		return errno != ERANGE && end == s.c_str() + s.size() && std::to_string(n) == s;
 	};
+	auto decimal = [](const string &s) {
+		if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+			return false;
+		}
+		idx_t i = 0;
+		if (s[0] == '-') {
+			i = 1;
+			if (i >= s.size()) {
+				return false;
+			}
+		}
+		idx_t dot = s.find('.', i);
+		if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+			return false;
+		}
+		idx_t int_len = dot - i;
+		idx_t frac_len = s.size() - dot - 1;
+		if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+			return false;
+		}
+		for (idx_t k = i; k < dot; k++) {
+			if (s[k] < '0' || s[k] > '9') {
+				return false;
+			}
+		}
+		for (idx_t k = dot + 1; k < s.size(); k++) {
+			if (s[k] < '0' || s[k] > '9') {
+				return false;
+			}
+		}
+		return true;
+	};
 	auto literal = [](const string &s) {
 		return "'" + StringUtil::Replace(s, "'", "''") + "'";
 	};
@@ -289,6 +321,9 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV6(const vector<Value> &input, boo
 			return "NULL";
 		}
 		if (kind == "integer" && integer(value)) {
+			return value;
+		}
+		if (kind == "decimal" && decimal(value)) {
 			return value;
 		}
 		if (kind == "boolean" && (value == "true" || value == "false")) {
@@ -698,6 +733,18 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV6(const vector<Value> &input, boo
 						}
 						return val;
 					}
+					if (vk == "decimal") {
+						if (!decimal(val)) {
+							throw BinderException("DDL CHECK decimal literal is invalid");
+						}
+						return val;
+					}
+					if (vk == "boolean") {
+						if (val != "true" && val != "false") {
+							throw BinderException("DDL CHECK boolean literal is invalid");
+						}
+						return mysql ? (val == "true" ? "1" : "0") : (val == "true" ? "TRUE" : "FALSE");
+					}
 					if (vk == "string") {
 						if (val.size() > 4096 || val.find('\0') != string::npos) {
 							throw BinderException("DDL CHECK string literal is invalid");
@@ -716,14 +763,14 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV6(const vector<Value> &input, boo
 						if (leaves > 16 || !Name(nd.column_name) || !nd.children.empty() || nd.values.size() != 1) {
 							throw BinderException("DDL CHECK comparison node is invalid");
 						}
-						if (nd.value_kind == "integer") {
+						if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
 							if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" &&
 							    nd.op != ">=") {
-								throw BinderException("DDL CHECK integer operator is invalid");
+								throw BinderException("DDL CHECK numeric operator is invalid");
 							}
-						} else if (nd.value_kind == "string") {
+						} else if (nd.value_kind == "string" || nd.value_kind == "boolean") {
 							if (nd.op != "=" && nd.op != "<>") {
-								throw BinderException("DDL CHECK string operator is invalid");
+								throw BinderException("DDL CHECK literal operator is invalid");
 							}
 						} else {
 							throw BinderException("DDL CHECK value kind is invalid");
@@ -733,6 +780,7 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV6(const vector<Value> &input, boo
 					if (nd.kind == "in") {
 						leaves++;
 						if (leaves > 16 || !Name(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+						    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
 						    nd.values.empty() || nd.values.size() > 32) {
 							throw BinderException("DDL CHECK IN node is invalid");
 						}
@@ -746,11 +794,11 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV6(const vector<Value> &input, boo
 					if (nd.kind == "between") {
 						leaves++;
 						if (leaves > 16 || !Name(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
-						    nd.value_kind != "integer" || nd.values.size() != 2) {
+						    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2) {
 							throw BinderException("DDL CHECK BETWEEN node is invalid");
 						}
-						return quote(nd.column_name) + " BETWEEN " + fmt_val("integer", nd.values[0]) + " AND " +
-						       fmt_val("integer", nd.values[1]);
+						return quote(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+						       fmt_val(nd.value_kind, nd.values[1]);
 					}
 					if (nd.kind == "and" || nd.kind == "or") {
 						if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() ||
