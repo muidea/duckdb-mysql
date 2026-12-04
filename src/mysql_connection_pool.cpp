@@ -7,13 +7,16 @@
 
 namespace duckdb {
 
+static bool ReadBooleanOption(ClientContext &ctx, const std::string &name, bool default_val);
+
 //===--------------------------------------------------------------------===//
 // MySQLConnectionPool
 //===--------------------------------------------------------------------===//
 MySQLConnectionPool::MySQLConnectionPool(ClientContext &context, string connection_string_p, string attach_path_p)
     : dbconnector::pool::ConnectionPool<MySQLConnection>(CreateConfig(context)),
       connection_string(std::move(connection_string_p)), attach_path(std::move(attach_path_p)),
-      type_config(MySQLTypeConfig(context)) {
+      type_config(MySQLTypeConfig(context)),
+      skip_network_calibration(ReadBooleanOption(context, "mysql_skip_network_calibration", false)) {
 }
 
 MySQLConnectionPool::~MySQLConnectionPool() = default;
@@ -24,7 +27,8 @@ std::unique_ptr<MySQLConnection> MySQLConnectionPool::CreateNewConnection() {
 	{
 		lock_guard<mutex> lock(calibration_lock);
 		config_snapshot = type_config;
-		should_calibrate = !network_calibration.is_calibrated && !network_calibration.calibration_failed;
+		should_calibrate =
+		    !skip_network_calibration && !network_calibration.is_calibrated && !network_calibration.calibration_failed;
 	}
 
 	auto conn = MySQLConnection::Open(config_snapshot, connection_string, attach_path);
@@ -97,6 +101,9 @@ NetworkCalibration MySQLConnectionPool::GetNetworkCalibration() const {
 }
 
 void MySQLConnectionPool::EnsureCalibrated(MySQLConnection &conn) {
+	if (skip_network_calibration) {
+		return;
+	}
 	bool needs_calibration = false;
 	{
 		lock_guard<mutex> lock(calibration_lock);

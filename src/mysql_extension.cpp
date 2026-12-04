@@ -18,6 +18,8 @@
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 
+#include <mutex>
+
 using namespace duckdb;
 
 // Fixed-point source text must retain numeric order in local comparisons.
@@ -250,7 +252,8 @@ static void LoadInternal(ExtensionLoader &loader) {
     RegisterMySQLDDLMetadata(loader);
     RegisterMySQLGuardedDDL(loader);
 #endif
-	mysql_library_init(0, NULL, NULL);
+	static std::once_flag mysql_library_init_once;
+	std::call_once(mysql_library_init_once, []() { mysql_library_init(0, NULL, NULL); });
 	MySQLClearCacheFunction clear_cache_func;
 	loader.RegisterFunction(clear_cache_func);
 	MySQLClearCacheFunction scoped_clear_cache_func(true);
@@ -379,6 +382,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("mysql_order_pushdown_enabled",
 	                          "Push ORDER BY and LIMIT clauses to MySQL (default: true)", LogicalType::BOOLEAN,
 	                          Value::BOOLEAN(true));
+	config.AddExtensionOption("mysql_skip_network_calibration",
+	                          "Skip MySQL connection pool latency/bandwidth calibration probes (default: false)",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	OptimizerExtension mysql_optimizer;
 	mysql_optimizer.optimize_function = MySQLOptimizer::Optimize;
 	OptimizerExtension::Register(config, std::move(mysql_optimizer));
