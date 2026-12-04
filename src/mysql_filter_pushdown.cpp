@@ -9,22 +9,33 @@
 
 namespace duckdb {
 
-static string TransformFilterExpr(const string &column_name, const Expression &expr);
+static bool TryTransformFilterExpr(const string &column_name, const Expression &expr, string &out);
 
-static string CreateConjunctionExpr(const string &column_name, const vector<unique_ptr<Expression>> &children,
-                                    const string &op) {
+static bool TryCreateConjunctionExpr(const string &column_name, const vector<unique_ptr<Expression>> &children,
+                                     const string &op, string &out) {
 	vector<string> parts;
 	for (auto &child : children) {
-		auto part = TransformFilterExpr(column_name, *child);
+		string part;
+		if (!TryTransformFilterExpr(column_name, *child, part)) {
+			out.clear();
+			return false;
+		}
 		if (part.empty()) {
-			return string();
+			if (op == "OR") {
+				// Dropping one branch of an OR would falsely discard rows matching the omitted branch.
+				out.clear();
+				return false;
+			}
+			continue;
 		}
 		parts.push_back(std::move(part));
 	}
 	if (parts.empty()) {
-		return string();
+		out.clear();
+		return true;
 	}
-	return "(" + StringUtil::Join(parts, " " + op + " ") + ")";
+	out = "(" + StringUtil::Join(parts, " " + op + " ") + ")";
+	return true;
 }
 
 static bool IsDirectColumnRef(const Expression &expr) {
@@ -32,7 +43,7 @@ static bool IsDirectColumnRef(const Expression &expr) {
 	       expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 }
 
-static string TransformFilterExpr(const string &column_name, const Expression &expr) {
+static bool TryTransformFilterExpr(const string &column_name, const Expression &expr, string &out) {
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &cmp = expr.Cast<BoundFunctionExpression>();
 		auto cmp_type = cmp.GetExpressionType();
@@ -45,80 +56,110 @@ static string TransformFilterExpr(const string &column_name, const Expression &e
 			constant = &left.Cast<BoundConstantExpression>().GetValue();
 			cmp_type = FlipComparisonExpression(cmp_type);
 		} else {
-			return string();
+			out.clear();
+			return false;
 		}
 		if (cmp_type != ExpressionType::COMPARE_EQUAL && cmp_type != ExpressionType::COMPARE_NOTEQUAL &&
 		    cmp_type != ExpressionType::COMPARE_LESSTHAN && cmp_type != ExpressionType::COMPARE_GREATERTHAN &&
 		    cmp_type != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
 		    cmp_type != ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
-			return string();
+			out.clear();
+			return false;
 		}
 		string constant_string;
 		if (!MySQLUtils::TryTransformConstant(*constant, constant_string)) {
-			return string();
+			out.clear();
+			return false;
 		}
 		auto operator_string = MySQLFilterPushdown::TransformComparison(cmp_type);
-		return StringUtil::Format("%s %s %s", column_name, operator_string, constant_string);
+		out = StringUtil::Format("%s %s %s", column_name, operator_string, constant_string);
+		return true;
 	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_CONJUNCTION: {
 		auto &conj = expr.Cast<BoundConjunctionExpression>();
 		auto op = conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND ? "AND" : "OR";
-		return CreateConjunctionExpr(column_name, conj.GetChildren(), op);
+		return TryCreateConjunctionExpr(column_name, conj.GetChildren(), op, out);
 	}
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &op = expr.Cast<BoundOperatorExpression>();
 		auto &children = op.GetChildren();
 		if (children.empty() || !IsDirectColumnRef(*children[0])) {
-			return string();
+			out.clear();
+			return false;
 		}
 		switch (op.GetExpressionType()) {
 		case ExpressionType::OPERATOR_IS_NULL:
-			return column_name + " IS NULL";
+			out = column_name + " IS NULL";
+			return true;
 		case ExpressionType::OPERATOR_IS_NOT_NULL:
-			return column_name + " IS NOT NULL";
+			out = column_name + " IS NOT NULL";
+			return true;
 		case ExpressionType::COMPARE_IN: {
 			if (children.size() <= 1) {
-				return string();
+				out.clear();
+				return false;
 			}
 			string in_list;
 			for (idx_t i = 1; i < children.size(); i++) {
 				if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-					return string();
+					out.clear();
+					return false;
 				}
 				string constant_string;
 				if (!MySQLUtils::TryTransformConstant(children[i]->Cast<BoundConstantExpression>().GetValue(),
 				                                      constant_string)) {
-					return string();
+					out.clear();
+					return false;
 				}
 				if (!in_list.empty()) {
 					in_list += ", ";
 				}
 				in_list += constant_string;
 			}
-			return column_name + " IN (" + in_list + ")";
+			out = column_name + " IN (" + in_list + ")";
+			return true;
 		}
 		default:
-			return string();
+			out.clear();
+			return false;
 		}
 	}
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		if (func.Function().GetName() == OptionalFilterScalarFun::NAME && func.BindInfo()) {
 			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
-			return data.child_filter_expr ? TransformFilterExpr(column_name, *data.child_filter_expr) : string();
+			if (!data.child_filter_expr) {
+				out.clear();
+				return true;
+			}
+			if (!TryTransformFilterExpr(column_name, *data.child_filter_expr, out)) {
+				// Optional pushdown hints (such as TopN dynamic filters) may be safely omitted.
+				out.clear();
+			}
+			return true;
 		}
 		if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
 			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-			return data.child_filter_expr ? TransformFilterExpr(column_name, *data.child_filter_expr) : string();
+			if (!data.child_filter_expr) {
+				out.clear();
+				return true;
+			}
+			if (!TryTransformFilterExpr(column_name, *data.child_filter_expr, out)) {
+				out.clear();
+			}
+			return true;
 		}
 		if (func.Function().GetName() == DynamicFilterScalarFun::NAME) {
-			return string();
+			out.clear();
+			return true;
 		}
-		return string();
+		out.clear();
+		return false;
 	}
 	default:
-		return string();
+		out.clear();
+		return false;
 	}
 }
 
@@ -141,15 +182,25 @@ string MySQLFilterPushdown::TransformComparison(ExpressionType type) {
 	}
 }
 
-string MySQLFilterPushdown::TransformFilter(string &column_name, TableFilter &filter) {
+bool MySQLFilterPushdown::TryTransformFilter(const string &column_name, TableFilter &filter, string &out) {
 	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
 		auto &expr_filter = filter.Cast<ExpressionFilter>();
 		if (!expr_filter.expr) {
-			return string();
+			out.clear();
+			return false;
 		}
-		return TransformFilterExpr(column_name, *expr_filter.expr);
+		return TryTransformFilterExpr(column_name, *expr_filter.expr, out);
 	}
-	return string();
+	out.clear();
+	return false;
+}
+
+string MySQLFilterPushdown::TransformFilter(string &column_name, TableFilter &filter) {
+	string out;
+	if (!TryTransformFilter(column_name, filter, out)) {
+		return string();
+	}
+	return out;
 }
 
 string MySQLFilterPushdown::TransformFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
@@ -176,11 +227,14 @@ string MySQLFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
 		}
 		auto column_name = MySQLUtils::WriteIdentifier(names[col_idx]);
 		auto &filter = entry.Filter();
-		auto new_filter = TransformFilter(column_name, const_cast<TableFilter &>(filter));
-		if (new_filter.empty()) {
+		string new_filter;
+		if (!TryTransformFilter(column_name, const_cast<TableFilter &>(filter), new_filter)) {
 			if (unpushed_columns) {
 				unpushed_columns->push_back(filter_col_idx);
 			}
+			continue;
+		}
+		if (new_filter.empty()) {
 			continue;
 		}
 		if (!result.empty()) {

@@ -8,9 +8,11 @@
 
 #pragma once
 
+#include "duckdb/common/shared_ptr.hpp"
 #include "mysql_field.hpp"
 
 namespace duckdb {
+struct OwnedMySQLConnection;
 
 using MySQLStatementPtr = duckdb::unique_ptr<MYSQL_STMT, void (*)(MYSQL_STMT *)>;
 
@@ -20,20 +22,17 @@ inline void MySQLStatementDelete(MYSQL_STMT *stmt) {
 }
 
 struct MySQLStatement {
+	shared_ptr<OwnedMySQLConnection> source_connection;
 	string query;
 	MYSQL_STMT *stmt;
 	vector<MySQLField> fields;
 
-	MySQLStatement(const string &query_p, MYSQL_STMT *stmt_p, vector<MySQLField> fields_p)
-	    : query(query_p), stmt(stmt_p), fields(std::move(fields_p)) {
+	MySQLStatement(const string &query_p, MYSQL_STMT *stmt_p, vector<MySQLField> fields_p,
+	               shared_ptr<OwnedMySQLConnection> source_connection_p = nullptr)
+	    : source_connection(std::move(source_connection_p)), query(query_p), stmt(stmt_p), fields(std::move(fields_p)) {
 	}
 
-	~MySQLStatement() {
-		if (stmt) {
-			mysql_stmt_free_result(stmt);
-			mysql_stmt_close(stmt);
-		}
-	}
+	~MySQLStatement();
 
 	const string &Query() {
 		return query;

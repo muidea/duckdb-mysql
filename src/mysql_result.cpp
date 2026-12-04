@@ -91,6 +91,14 @@ MySQLResult::~MySQLResult() {
 	if (stream_active && !exhausted) {
 		TryCancelQuery();
 	}
+	if (stmt) {
+		if (source_connection) {
+			lock_guard<mutex> l(source_connection->connection_lock);
+			stmt.reset();
+		} else {
+			stmt.reset();
+		}
+	}
 }
 
 void MySQLResult::HandleTruncatedData() {
@@ -147,6 +155,11 @@ bool MySQLResult::FetchNext() {
 		std::memset(f.bind_buffer.data(), '\0', f.bind_buffer.size());
 #endif
 		f.ResetBind();
+	}
+
+	unique_lock<mutex> conn_guard;
+	if (source_connection) {
+		conn_guard = unique_lock<mutex>(source_connection->connection_lock);
 	}
 
 	int res = mysql_stmt_fetch(stmt.get());

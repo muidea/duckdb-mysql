@@ -8,6 +8,7 @@
 #pragma once
 
 #include "duckdb/transaction/transaction.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "mysql_connection.hpp"
 #include "mysql_connection_pool.hpp"
 
@@ -38,6 +39,7 @@ private:
 	void EnsureConnection();
 
 	MySQLCatalog &catalog;
+	mutex transaction_lock;
 	MySQLPooledConnection pooled_connection;
 	bool transactions_enabled = true;
 	MySQLTransactionState transaction_state = MySQLTransactionState::TRANSACTION_NOT_YET_STARTED;

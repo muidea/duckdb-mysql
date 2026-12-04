@@ -296,10 +296,13 @@ string ExtractFilters(PhysicalOperator &child, const string &statement) {
 				throw NotImplementedException("Unsupported filter column in MySQL %s statement", statement);
 			}
 			string escaped_col = MySQLUtils::WriteIdentifier(table_scan.names[col_id]);
-			auto filter_str = MySQLFilterPushdown::TransformFilter(escaped_col, const_cast<TableFilter &>(filter));
-			if (filter_str.empty()) {
+			string filter_str;
+			if (!MySQLFilterPushdown::TryTransformFilter(escaped_col, const_cast<TableFilter &>(filter), filter_str)) {
 				throw NotImplementedException("Unsupported filter on column \"%s\" in MySQL %s statement",
 				                              table_scan.names[col_id], statement);
+			}
+			if (filter_str.empty()) {
+				continue;
 			}
 			if (result.empty()) {
 				result = std::move(filter_str);

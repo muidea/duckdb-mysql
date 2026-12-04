@@ -122,6 +122,10 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV4(const vector<Value> &input, boo
 			value = "NULL";
 		else if (d.default_kind == "integer" && integer(d.default_value))
 			value = d.default_value;
+		else if (d.default_kind == "decimal" && SimpleDecimalLiteral(d.default_value))
+			value = d.default_value;
+		else if (d.default_kind == "boolean" && (d.default_value == "true" || d.default_value == "false"))
+			value = mysql ? (d.default_value == "true" ? "1" : "0") : (d.default_value == "true" ? "TRUE" : "FALSE");
 		else if (d.default_kind == "string" && d.default_value.size() <= 4096 &&
 		         d.default_value.find('\0') == string::npos)
 			value = literal(d.default_value);
@@ -155,6 +159,8 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV4(const vector<Value> &input, boo
 				throw BinderException("DDL reference fields are invalid");
 			if (mysql && d.constraint_kind == "primary_key" && d.constraint_name != "PRIMARY")
 				throw BinderException("DDL primary key name cannot be preserved");
+			if (mysql && d.constraint_kind == "unique" && StringUtil::CIEquals(d.constraint_name, "PRIMARY"))
+				throw BinderException("DDL MySQL UNIQUE constraint cannot be named PRIMARY");
 		} else if (d.constraint_kind == "check") {
 			if (!d.constraint_keys.empty() || !d.reference_schema.empty() || !d.reference_table.empty() ||
 			    !d.reference_keys.empty() || !Name(d.check_column) || !integer(d.check_value))

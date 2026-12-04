@@ -525,7 +525,8 @@ static unique_ptr<GlobalTableFunctionState> MySQLInitGlobalState(ClientContext &
 
 	string filter_string;
 
-	if (!use_text_protocol && bind_data.use_predicate_analyzer && input.filters && input.filters->HasFilters()) {
+	if (bind_data.limit.empty() && !use_text_protocol && bind_data.use_predicate_analyzer && input.filters &&
+	    input.filters->HasFilters()) {
 		try {
 			MySQLStatisticsCollector stats_collector(con, mysql_catalog.GetStatsCache());
 			PredicateAnalyzer analyzer(stats_collector, bind_data.table.schema.name.GetIdentifierName(),

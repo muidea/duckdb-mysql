@@ -7,6 +7,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "mysql_filter_pushdown.hpp"
 #include "mysql_parameter.hpp"
@@ -208,6 +209,116 @@ int main() {
 		        "unpushable predicate must select EXECUTE_ALL_LOCALLY");
 		Require(plan.pushed_filter_indices.empty() && plan.local_filter_indices.size() == 1,
 		        "unpushable predicate must land in local_filter_indices");
+	}
+
+	// 7. TopN DynamicFilter inside CONJUNCTION_AND (ASC & DESC) + unpushable ExpressionFilter
+	{
+		Value ts_2026_07_20 =
+		    Value::TIMESTAMP(Timestamp::FromDatetime(Date::FromDate(2026, 7, 20), Time::FromTime(0, 0, 0, 0)));
+		vector<column_t> col_ids {0};
+		vector<string> names {"start_time"};
+		auto make_dynamic_expr = [&]() {
+			auto df_data = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, ts_2026_07_20);
+			return CreateDynamicFilterExpression(std::move(df_data), LogicalType::TIMESTAMP);
+		};
+
+		// 7a. ASC TopN: CONJUNCTION_AND([Constant(>= '2026-07-20 00:00:00'), Optional(Dynamic)])
+		{
+			TableFilterSet fs;
+			auto and_f = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+			and_f->GetChildrenMutable().push_back(
+			    MakeColComparison(ExpressionType::COMPARE_GREATERTHANOREQUALTO, ts_2026_07_20));
+			and_f->GetChildrenMutable().push_back(
+			    CreateOptionalFilterExpression(make_dynamic_expr(), LogicalType::TIMESTAMP));
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(and_f)));
+			vector<column_t> unpushed;
+			auto where = MySQLFilterPushdown::TransformFilters(col_ids, &fs, names, &unpushed);
+			Require(where == "(`start_time` >= '2026-07-20 00:00:00')",
+			        "ASC TopN DynamicFilter must preserve mandatory comparison");
+			Require(unpushed.empty(), "ASC TopN DynamicFilter must not mark column unpushed");
+		}
+
+		// 7b. DESC TopN: CONJUNCTION_AND([Constant(>= '2026-07-20 00:00:00'), Optional(OR([IsNull, Dynamic]))])
+		{
+			TableFilterSet fs;
+			auto or_f = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+			or_f->GetChildrenMutable().push_back(ExpressionFilter::CreateNullCheckExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0ULL), ExpressionType::OPERATOR_IS_NULL));
+			or_f->GetChildrenMutable().push_back(make_dynamic_expr());
+			auto and_f = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+			and_f->GetChildrenMutable().push_back(
+			    MakeColComparison(ExpressionType::COMPARE_GREATERTHANOREQUALTO, ts_2026_07_20));
+			and_f->GetChildrenMutable().push_back(
+			    CreateOptionalFilterExpression(std::move(or_f), LogicalType::TIMESTAMP));
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(and_f)));
+			vector<column_t> unpushed;
+			auto where = MySQLFilterPushdown::TransformFilters(col_ids, &fs, names, &unpushed);
+			Require(where == "(`start_time` >= '2026-07-20 00:00:00')",
+			        "DESC TopN Optional(OR(IS NULL, Dynamic)) must drop only optional hint");
+			Require(unpushed.empty(), "DESC TopN DynamicFilter must not mark column unpushed");
+		}
+
+		// 7c. Standalone Optional(Dynamic) & Optional(OR([IsNull, Dynamic]))
+		{
+			TableFilterSet fs;
+			fs.PushFilter(ProjectionIndex(0),
+			              make_uniq<ExpressionFilter>(
+			                  CreateOptionalFilterExpression(make_dynamic_expr(), LogicalType::TIMESTAMP)));
+			vector<column_t> unpushed;
+			auto where = MySQLFilterPushdown::TransformFilters(col_ids, &fs, names, &unpushed);
+			Require(where.empty() && unpushed.empty(), "standalone Optional(Dynamic) must be safely omitted");
+
+			TableFilterSet fs2;
+			auto or_f = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+			or_f->GetChildrenMutable().push_back(ExpressionFilter::CreateNullCheckExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0ULL), ExpressionType::OPERATOR_IS_NULL));
+			or_f->GetChildrenMutable().push_back(make_dynamic_expr());
+			fs2.PushFilter(ProjectionIndex(0),
+			               make_uniq<ExpressionFilter>(
+			                   CreateOptionalFilterExpression(std::move(or_f), LogicalType::TIMESTAMP)));
+			where = MySQLFilterPushdown::TransformFilters(col_ids, &fs2, names, &unpushed);
+			Require(where.empty() && unpushed.empty(),
+			        "standalone Optional(OR(IS NULL, Dynamic)) must be safely omitted without emitting IS NULL");
+		}
+
+		// 7d. Bare CONJUNCTION_OR([IsNull, Dynamic]) must never drop Dynamic branch and emit IS NULL alone
+		{
+			TableFilterSet fs;
+			auto or_f = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+			or_f->GetChildrenMutable().push_back(ExpressionFilter::CreateNullCheckExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0ULL), ExpressionType::OPERATOR_IS_NULL));
+			or_f->GetChildrenMutable().push_back(make_dynamic_expr());
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(or_f)));
+			vector<column_t> unpushed;
+			auto where = MySQLFilterPushdown::TransformFilters(col_ids, &fs, names, &unpushed);
+			Require(where.empty() && unpushed.size() == 1 && unpushed[0] == 0,
+			        "bare OR with DynamicFilter must fall back locally instead of emitting partial IS NULL");
+		}
+
+		// 7e. Arbitrary ExpressionFilter must return false cleanly without throwing
+		{
+			TableFilterSet fs;
+			fs.PushFilter(ProjectionIndex(0),
+			              make_uniq<ExpressionFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))));
+			vector<column_t> unpushed;
+			auto where = MySQLFilterPushdown::TransformFilters(col_ids, &fs, names, &unpushed);
+			Require(where.empty() && unpushed.size() == 1 && unpushed[0] == 0,
+			        "ExpressionFilter must mark column unpushed without throwing");
+		}
+
+		// 7f. Unpushable CONJUNCTION_AND([Constant(ok), Constant(oob)]) must fall back locally
+		{
+			TableFilterSet fs;
+			auto and_f = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+			and_f->GetChildrenMutable().push_back(
+			    MakeColComparison(ExpressionType::COMPARE_GREATERTHANOREQUALTO, ts_2026_07_20));
+			and_f->GetChildrenMutable().push_back(MakeColComparison(ExpressionType::COMPARE_LESSTHAN, d_bc));
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(and_f)));
+			vector<column_t> unpushed;
+			auto where = MySQLFilterPushdown::TransformFilters(col_ids, &fs, names, &unpushed);
+			Require(where.empty() && unpushed.size() == 1 && unpushed[0] == 0,
+			        "CONJUNCTION_AND containing unpushable constant must record unpushed column");
+		}
 	}
 
 	std::cout << "MySQL temporal behavior tests passed\n";

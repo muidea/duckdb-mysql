@@ -15,6 +15,8 @@ namespace duckdb {
 class MySQLOptimizer {
 public:
 	static void Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
+	//! Test-only entry point for offline planner tests without live catalog statistics.
+	static void OptimizeAggregatesWithoutCostModel(unique_ptr<LogicalOperator> &plan);
 };
 
 } // namespace duckdb

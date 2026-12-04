@@ -1,4 +1,5 @@
 #include "storage/mysql_predicate_analyzer.hpp"
+#include "mysql_filter_pushdown.hpp"
 #include "mysql_utils.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -125,7 +126,11 @@ bool PredicateAnalyzer::CanPushFilter(TableFilter &filter) const {
 		return false;
 	}
 	auto &ef = filter.Cast<ExpressionFilter>();
-	return ef.expr && IsPushableFilterExpression(*ef.expr);
+	if (!ef.expr) {
+		return false;
+	}
+	string probe_sql;
+	return MySQLFilterPushdown::TryTransformFilter("`col`", filter, probe_sql) && !probe_sql.empty();
 }
 
 string PredicateAnalyzer::TransformComparisonOperator(ExpressionType type) const {
@@ -240,16 +245,11 @@ static string TransformExprToMySQL(const string &col_escaped, const Expression &
 }
 
 string PredicateAnalyzer::TransformFilterToMySQL(const string &column_name, TableFilter &filter) const {
-	string col_escaped = MySQLUtils::WriteIdentifier(column_name);
-	if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+	string out;
+	if (!MySQLFilterPushdown::TryTransformFilter(MySQLUtils::WriteIdentifier(column_name), filter, out)) {
 		return "";
 	}
-	auto &ef = filter.Cast<ExpressionFilter>();
-	if (!ef.expr) {
-		return "";
-	}
-	return TransformExprToMySQL(col_escaped, *ef.expr,
-	                            [this](ExpressionType type) { return TransformComparisonOperator(type); });
+	return out;
 }
 
 static double EstimateExprSelectivity(MySQLStatisticsCollector &stats, const MySQLTableStats &table_stats,
@@ -266,6 +266,19 @@ static double EstimateExprSelectivity(MySQLStatisticsCollector &stats, const MyS
 		if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 			double selectivity = 1.0;
 			for (const auto &child : conj.GetChildren()) {
+				if (child->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &func = child->Cast<BoundFunctionExpression>();
+					if (func.Function().GetName() == DynamicFilterScalarFun::NAME) {
+						continue;
+					}
+					if (UnwrapOptionalFilterExpr(*child)) {
+						ExpressionFilter probe(child->Copy());
+						string probe_sql;
+						if (MySQLFilterPushdown::TryTransformFilter("`col`", probe, probe_sql) && probe_sql.empty()) {
+							continue;
+						}
+					}
+				}
 				selectivity *= EstimateExprSelectivity(stats, table_stats, schema, table, column_name, *child);
 			}
 			return selectivity;
@@ -494,6 +507,14 @@ FilterAnalysisResult PredicateAnalyzer::AnalyzeFilters(const vector<column_t> &c
 		}
 		string column_name = names[actual_col_idx];
 		auto &filter = entry.Filter();
+		string probe_sql;
+		if (MySQLFilterPushdown::TryTransformFilter(MySQLUtils::WriteIdentifier(column_name),
+		                                            const_cast<TableFilter &>(filter), probe_sql) &&
+		    probe_sql.empty()) {
+			// Purely optional/dynamic hint (e.g. TopN dynamic filter); omit so cost model
+			// does not demote mandatory filters to local execution.
+			continue;
+		}
 
 		auto analysis = AnalyzeFilter(column_name, filter);
 		analysis.column_index = col_idx;

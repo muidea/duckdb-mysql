@@ -14,6 +14,20 @@ namespace duckdb {
 
 static bool debug_mysql_print_queries = false;
 
+MySQLStatement::~MySQLStatement() {
+	if (stmt) {
+		if (source_connection) {
+			lock_guard<mutex> l(source_connection->connection_lock);
+			mysql_stmt_free_result(stmt);
+			mysql_stmt_close(stmt);
+		} else {
+			mysql_stmt_free_result(stmt);
+			mysql_stmt_close(stmt);
+		}
+		stmt = nullptr;
+	}
+}
+
 MySQLConnection::MySQLConnection(shared_ptr<OwnedMySQLConnection> connection_p, MySQLTypeConfig type_config_p,
                                  const string &connection_string_p)
     : connection(std::move(connection_p)), type_config(std::move(type_config_p)),
@@ -43,13 +57,11 @@ MySQLConnection MySQLConnection::Open(MySQLTypeConfig type_config, const string 
 	return MySQLConnection(std::move(connection), std::move(type_config), connection_string);
 }
 
-idx_t MySQLConnection::MySQLExecute(MYSQL_STMT *stmt, const string &query, const vector<Value> &params, bool streaming,
-                                    bool prepared) {
+idx_t MySQLConnection::MySQLExecuteLocked(MYSQL_STMT *stmt, const string &query, const vector<Value> &params,
+                                          bool streaming, bool prepared) {
 	if (MySQLConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
-
-	lock_guard<mutex> l(query_lock);
 
 	if (!stmt) { // basic interface
 		auto con = GetConn();
@@ -120,12 +132,18 @@ idx_t MySQLConnection::MySQLExecute(MYSQL_STMT *stmt, const string &query, const
 unique_ptr<MySQLResult> MySQLConnection::QueryInternal(const string &query, const vector<Value> &params,
                                                        MySQLResultStreaming streaming,
                                                        MySQLConnectorInterface con_interface) {
-	auto con = GetConn();
+	lock_guard<mutex> l(query_lock);
+	auto owned = connection;
+	if (!owned || !owned->connection) {
+		throw InternalException("MySQLConnection::GetConn - no connection available");
+	}
+	lock_guard<mutex> conn_l(owned->connection_lock);
+	auto con = owned->connection;
 	bool result_streaming = streaming == MySQLResultStreaming::ALLOW_STREAMING;
 	bool basic_interface = con_interface == MySQLConnectorInterface::BASIC;
 
 	if (basic_interface) {
-		MySQLExecute(nullptr, query, params, result_streaming);
+		MySQLExecuteLocked(nullptr, query, params, result_streaming);
 		return unique_ptr<MySQLResult>(nullptr);
 	}
 
@@ -133,10 +151,10 @@ unique_ptr<MySQLResult> MySQLConnection::QueryInternal(const string &query, cons
 	if (!stmt) {
 		throw IOException("%s", MySQLQueryErrorMessage(con, nullptr, "source_prepare", query));
 	}
-	idx_t affected_rows = MySQLExecute(stmt.get(), query, params, result_streaming);
-	unsigned long connection_id = connection->GetID();
+	idx_t affected_rows = MySQLExecuteLocked(stmt.get(), query, params, result_streaming);
+	unsigned long connection_id = owned->GetID();
 	return make_uniq<MySQLResult>(query, std::move(stmt), type_config, connection_string, connection_id, streaming,
-	                              affected_rows, vector<MySQLField>(), connection);
+	                              affected_rows, vector<MySQLField>(), owned);
 }
 
 unique_ptr<MySQLResult> MySQLConnection::Query(const string &query, MySQLResultStreaming streaming) {
@@ -154,7 +172,12 @@ unique_ptr<MySQLTextResult> MySQLConnection::QueryText(const string &query) {
 	}
 
 	lock_guard<mutex> l(query_lock);
-	auto con = GetConn();
+	auto owned = connection;
+	if (!owned || !owned->connection) {
+		throw InternalException("MySQLConnection::GetConn - no connection available");
+	}
+	lock_guard<mutex> conn_l(owned->connection_lock);
+	auto con = owned->connection;
 	int res_query = mysql_real_query(con, query.c_str(), query.size());
 	if (res_query != 0) {
 		throw IOException("%s", MySQLQueryErrorMessage(con, nullptr, "source_execute", query));
@@ -170,18 +193,29 @@ unique_ptr<MySQLTextResult> MySQLConnection::QueryText(const string &query) {
 
 unique_ptr<MySQLResult> MySQLConnection::Query(MySQLStatement &stmt, const vector<Value> &params,
                                                MySQLResultStreaming streaming) {
-
+	lock_guard<mutex> l(query_lock);
+	auto owned = connection;
+	if (!owned || !owned->connection) {
+		throw InternalException("MySQLConnection::GetConn - no connection available");
+	}
+	lock_guard<mutex> conn_l(owned->connection_lock);
 	bool result_streaming = streaming == MySQLResultStreaming::ALLOW_STREAMING;
 	bool prepared = true;
-	idx_t affected_rows = MySQLExecute(stmt.get(), stmt.Query(), params, result_streaming, prepared);
+	idx_t affected_rows = MySQLExecuteLocked(stmt.get(), stmt.Query(), params, result_streaming, prepared);
 	auto stmt_ptr = stmt.release();
-	unsigned long connection_id = connection->GetID();
+	unsigned long connection_id = owned->GetID();
 	return make_uniq<MySQLResult>(stmt.Query(), std::move(stmt_ptr), type_config, connection_string, connection_id,
-	                              streaming, affected_rows, stmt.FieldsCopy(), connection);
+	                              streaming, affected_rows, stmt.FieldsCopy(), owned);
 }
 
 unique_ptr<MySQLStatement> MySQLConnection::Prepare(const string &query) {
-	auto con = GetConn();
+	lock_guard<mutex> l(query_lock);
+	auto owned = connection;
+	if (!owned || !owned->connection) {
+		throw InternalException("MySQLConnection::GetConn - no connection available");
+	}
+	lock_guard<mutex> conn_l(owned->connection_lock);
+	auto con = owned->connection;
 
 	auto stmt = MySQLStatementPtr(mysql_stmt_init(con), MySQLStatementDelete);
 	if (!stmt) {
@@ -198,7 +232,7 @@ unique_ptr<MySQLStatement> MySQLConnection::Prepare(const string &query) {
 		throw InvalidInputException("Failed to fetch return types for query '%s'", query);
 	}
 
-	return make_uniq<MySQLStatement>(query, stmt.release(), std::move(fields));
+	return make_uniq<MySQLStatement>(query, stmt.release(), std::move(fields), owned);
 }
 
 static bool IsStarRocksVersion(const string &input) {
@@ -216,8 +250,14 @@ static int ParseMajorVersion(const string &version) {
 }
 
 MySQLBackendCapabilities MySQLConnection::DetectBackendCapabilities() {
+	lock_guard<mutex> l(query_lock);
+	auto owned = connection;
+	if (!owned || !owned->connection) {
+		throw InternalException("MySQLConnection::GetConn - no connection available");
+	}
+	lock_guard<mutex> conn_l(owned->connection_lock);
 	MySQLBackendCapabilities caps;
-	auto con = GetConn();
+	auto con = owned->connection;
 	MySQLConnectionParameters connection_params;
 	unordered_set<string> unused;
 	std::tie(connection_params, unused) = MySQLUtils::ParseConnectionParameters(connection_string);
@@ -317,7 +357,8 @@ bool MySQLConnection::IsOpen() {
 }
 
 void MySQLConnection::Close() {
-	if (!IsOpen()) {
+	lock_guard<mutex> l(query_lock);
+	if (!connection) {
 		return;
 	}
 	connection = nullptr;

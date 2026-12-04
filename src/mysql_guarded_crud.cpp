@@ -62,7 +62,7 @@ static unique_ptr<FunctionData> Bind(ClientContext &ctx, TableFunctionBindInput 
         auto name=in.named_parameters.find("returning_name"),oid=in.named_parameters.find("returning_oid");
         if(name==in.named_parameters.end() || oid==in.named_parameters.end() || name->second.IsNull() || oid->second.IsNull()) Reject();
         data->returning_name=name->second.GetValue<string>();data->returning_oid=oid->second.GetValue<int64_t>();
-        if(!SimpleName(data->returning_name) || (data->returning_oid!=20 && data->returning_oid!=21 && data->returning_oid!=23)) Reject();
+        if(!SimpleName(data->returning_name) || (data->returning_oid!=20 && data->returning_oid!=21 && data->returning_oid!=23 && data->returning_oid!=1700)) Reject();
         auto keys=in.named_parameters.find("returning_keys");if(keys!=in.named_parameters.end()) data->returning_keys=StructValue::GetChildren(keys->second);
         if(data->returning_keys.size()>4096) Reject();
     }
@@ -172,7 +172,19 @@ static CanonicalPGType Canonical(const string &data_type, const string &column_t
         else if (data_type == "int") p = 10;
         else if (data_type == "bigint") p = 20;
         else if (data_type == "decimal") {
-            if (!DecimalArgs(column_type.substr(0, column_type.find(' ')), p, s) || p > 38) { out.name.clear(); return out; }
+            if (!no_text || column_type.find("zerofill") != string::npos ||
+                !DecimalArgs(column_type.substr(0, column_type.find(' ')), p, s)) {
+                out.name.clear();
+                return out;
+            }
+            if (p > 38) {
+                out.name = "numeric";
+                out.oid = 1700;
+                out.typmod = -1;
+                out.supported = false;
+                out.reason = "wide_unsigned_decimal_not_supported";
+                return out;
+            }
         } else { out.name.clear(); return out; }
         out.typmod = ((p & 0xffff) << 16 | (s & 0x7ff)) + 4;
         // Canonical NUMERIC(p,0); pg_adapter normalizes the unsigned DuckDB
@@ -257,8 +269,8 @@ static CanonicalPGType Canonical(const string &data_type, const string &column_t
     }
     if (data_type == "enum") {
         out.name = "text"; out.oid = 25;
-        out.supported = unicode_text;
-        if (!out.supported) out.reason = "enum_collation_not_certified";
+        out.supported = false;
+        out.reason = "enum_not_supported";
         return out;
     }
     if (data_type == "set") { out.name = "text"; out.oid = 25; out.supported = false; out.reason = "set_not_supported"; return out; }
@@ -301,8 +313,16 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, boo
         // writes. Keep the table usable for its other columns; reject only an
         // actual reference to the generated column through write.supported.
         bool generated=!cols->GetString(7).empty();
+        const auto dt = cols->GetString(1);
+        const auto ct = cols->GetString(2);
+        const bool is_unsigned = ct.find("unsigned") != string::npos;
+        const bool is_zerofill = ct.find("zerofill") != string::npos;
+        const bool auto_signed_ok = !is_unsigned && !is_zerofill &&
+            (dt == "smallint" || dt == "mediumint" || dt == "int" || dt == "bigint");
+        const bool auto_unsigned_ok = is_unsigned && !is_zerofill &&
+            (dt == "tinyint" || dt == "smallint" || dt == "mediumint" || dt == "int" || dt == "bigint");
         if ((!generated && !cols->GetString(6).empty() && !automatic) ||
-            (automatic && (!primary || (cols->GetString(1)!="smallint" && cols->GetString(1)!="int" && cols->GetString(1)!="bigint") || cols->GetString(2).find("unsigned")!=string::npos))) Reject();
+            (automatic && (!primary || (!auto_signed_ok && !auto_unsigned_ok)))) Reject();
         // Literal defaults remain source semantics, never translated into SQL.
         // Generated/ON UPDATE expressions stay outside this contract. Older
         // MySQL versions do not mark CURRENT_TIMESTAMP DEFAULT_GENERATED.
@@ -326,7 +346,7 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, boo
     return out+"]}";
 }
 static string ErrorState(unsigned int code) {
-    switch(code) {case 1062:return "23505"; case 1048:case 1364:return "23502"; case 1264:return "22003";
+    switch(code) {case 1062:return "23505"; case 1048:case 1364:return "23502"; case 1264:case 1690:return "22003";
     case 1292:return "22007"; case 1406:return "22001"; case 1213:return "40P01"; case 1205:case 3572:return "55P03"; case 1142:case 1143:case 1227:case 1044:case 1045:return "42501";
     case 1146:return "42P01"; case 1054:return "42703";
     case 2002:case 2003:case 2006:case 2013:case 2055:return "08006";
@@ -413,17 +433,31 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
                 d.returning && mariadb && (field_count == 1 || (field_count == 0 && is_delete_returning));
             if ((field_count != 0 && !native_returning) || mysql_stmt_param_count(statement->get())!=d.params.size()) Reject();
             if(d.returning && !native_returning) {
-                auto key=Query(c,"SELECT DATA_TYPE,COALESCE(EXTRA,'') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=? AND COLUMN_KEY='PRI' AND IS_NULLABLE='NO' AND (SELECT COUNT(*) FROM information_schema.STATISTICS k WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.INDEX_NAME='PRIMARY')=1",{Value(d.schema),Value(d.table),Value(d.returning_name),Value(d.schema),Value(d.table)});
-                if(!key->Next()) Reject();auto type=key->GetString(0);automatic_key=key->GetString(1)=="auto_increment";
-                auto oid=type=="smallint"?21:type=="int"||type=="mediumint"?23:type=="bigint"?20:0;
+                auto key=Query(c,"SELECT DATA_TYPE,COALESCE(EXTRA,''),COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=? AND COLUMN_KEY='PRI' AND IS_NULLABLE='NO' AND (SELECT COUNT(*) FROM information_schema.STATISTICS k WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.INDEX_NAME='PRIMARY')=1",{Value(d.schema),Value(d.table),Value(d.returning_name),Value(d.schema),Value(d.table)});
+                if(!key->Next()) Reject();auto type=key->GetString(0);automatic_key=key->GetString(1)=="auto_increment";auto col_type=key->GetString(2);
+                const bool key_unsigned=col_type.find("unsigned")!=string::npos;
+                const bool key_zerofill=col_type.find("zerofill")!=string::npos;
+                int64_t oid=0;
+                if (key_unsigned && !key_zerofill) {
+                    if (type=="tinyint" || type=="smallint" || type=="mediumint" || type=="int" || type=="bigint") oid=1700;
+                } else if (!key_unsigned && !key_zerofill) {
+                    oid=type=="smallint"?21:type=="int"||type=="mediumint"?23:type=="bigint"?20:0;
+                }
                 if(oid!=d.returning_oid || key->Next() || (d.returning_keys.empty() && !automatic_key)) Reject();
             } else if (native_returning) {
                 if (!d.returning_keys.empty()) Reject();
                 auto col=Query(c,"SELECT DATA_TYPE,COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?",{Value(d.schema),Value(d.table),Value(d.returning_name)});
                 if(!col->Next()) Reject();
                 auto type=col->GetString(0), ctype=col->GetString(1);
-                if (col->Next() || ctype.find("unsigned")!=string::npos || ctype.find("zerofill")!=string::npos) Reject();
-                auto oid=type=="smallint"?21:type=="int"||type=="mediumint"?23:type=="bigint"?20:0;
+                const bool key_unsigned=ctype.find("unsigned")!=string::npos;
+                const bool key_zerofill=ctype.find("zerofill")!=string::npos;
+                if (col->Next() || key_zerofill) Reject();
+                int64_t oid=0;
+                if (key_unsigned) {
+                    if (type=="tinyint" || type=="smallint" || type=="mediumint" || type=="int" || type=="bigint") oid=1700;
+                } else {
+                    oid=type=="smallint"?21:type=="int"||type=="mediumint"?23:type=="bigint"?20:0;
+                }
                 if(oid!=d.returning_oid) Reject();
             }
             auto raw_statement=statement->get();
@@ -439,6 +473,7 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
             if(native_returning) {
                 if (result->Fields().size() != 1) Reject();
                 int64_t count=0;
+                const char *allowed_digits = d.returning_oid==1700 ? "0123456789" : "0123456789-";
                 while(true) {
                     auto &chunk = result->NextChunk();
                     if (chunk.size() == 0) break;
@@ -448,7 +483,7 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
                         auto val = chunk.GetValue(0, r);
                         if (val.IsNull()) Reject();
                         auto id = val.DefaultCastAs(LogicalType::VARCHAR).ToString();
-                        if(id.empty() || id.size()>20 || id.find_first_not_of("0123456789-")!=string::npos) Reject();
+                        if(id.empty() || id.size()>20 || id.find_first_not_of(allowed_digits)!=string::npos) Reject();
                         if(count>1)returned_rows+=",";returned_rows+="["+Quote(id)+"]";
                     }
                 }
@@ -459,21 +494,31 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
                 vector<Value> keys=d.returning_keys;
                 if(keys.empty()) {
                     auto id=mysql_stmt_insert_id(raw_statement);
-                    if(affected!=1 || id==0 || id>9223372036854775807ULL) Reject();
-                    keys.push_back(Value::BIGINT(static_cast<int64_t>(id)));
+                    if (d.returning_oid==1700) {
+                        if(affected!=1 || id==0) Reject();
+                        keys.push_back(Value::UBIGINT(static_cast<uint64_t>(id)));
+                    } else {
+                        if(affected!=1 || id==0 || id>9223372036854775807ULL) Reject();
+                        keys.push_back(Value::BIGINT(static_cast<int64_t>(id)));
+                    }
                 }
                 if(affected<1 || affected>4096 || affected!=static_cast<int64_t>(keys.size())) Reject();
                 string selectors;
                 for(auto &v:keys) {
-                    if(v.IsNull() || (v.type().id()!=LogicalTypeId::SMALLINT && v.type().id()!=LogicalTypeId::INTEGER && v.type().id()!=LogicalTypeId::BIGINT)) Reject();
+                    if (d.returning_oid==1700) {
+                        if(v.IsNull() || v.type().id()!=LogicalTypeId::UBIGINT) Reject();
+                    } else {
+                        if(v.IsNull() || (v.type().id()!=LogicalTypeId::SMALLINT && v.type().id()!=LogicalTypeId::INTEGER && v.type().id()!=LogicalTypeId::BIGINT)) Reject();
+                    }
                     if(!selectors.empty())selectors+=",";selectors+="?";
                 }
                 auto rows=Query(c,"SELECT CAST("+MySQLUtils::WriteIdentifier(d.returning_name)+" AS CHAR) FROM "+MySQLUtils::WriteIdentifier(d.schema)+"."+MySQLUtils::WriteIdentifier(d.table)+" WHERE "+MySQLUtils::WriteIdentifier(d.returning_name)+" IN ("+selectors+")",keys);
                 int64_t count=0;
+                const char *allowed_digits = d.returning_oid==1700 ? "0123456789" : "0123456789-";
                 while(rows->Next()) {
                     if(rows->IsNull(0) || ++count>affected) Reject();
                     auto id=rows->GetString(0);
-                    if(id.empty() || id.size()>20 || id.find_first_not_of("0123456789-")!=string::npos) Reject();
+                    if(id.empty() || id.size()>20 || id.find_first_not_of(allowed_digits)!=string::npos) Reject();
                     if(count>1)returned_rows+=",";returned_rows+="["+Quote(id)+"]";
                 }
                 if(count!=affected || mysql_warning_count(c.GetConn())!=0) Reject();returned_rows+="]";

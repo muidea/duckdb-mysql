@@ -21,10 +21,8 @@ public:
 	                               vector<column_t> *unpushed_columns = nullptr);
 
 	static string TransformFilter(string &column_name, TableFilter &filter);
+	static bool TryTransformFilter(const string &column_name, TableFilter &filter, string &out);
 	static string TransformComparison(ExpressionType type);
-
-private:
-	static string CreateExpression(string &column_name, vector<unique_ptr<TableFilter>> &filters, string op);
 };
 
 } // namespace duckdb
