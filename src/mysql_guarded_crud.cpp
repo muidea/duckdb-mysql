@@ -74,8 +74,59 @@ static unique_ptr<FunctionData> Bind(ClientContext &ctx, TableFunctionBindInput 
     if (data->diagnostics) { names.push_back("source_error"); types.push_back(LogicalType::VARCHAR); }
     return std::move(data);
 }
+static string ErrorState(unsigned int code) {
+    switch(code) {case 1062:return "23505"; case 1048:case 1364:return "23502"; case 1264:case 1690:return "22003";
+    case 1292:return "22007"; case 1406:return "22001"; case 1213:return "40P01"; case 1205:return "55P03"; case 1142:case 1143:case 1227:case 1044:case 1045:return "42501";
+    case 1146:return "42P01"; case 1054:return "42703";
+    case 2002:case 2003:case 2006:case 2013:case 2055:return "08006";
+    default:return "HY000";}
+}
+static GuardedSourceError SourceError(MYSQL *raw, MYSQL_STMT *statement = nullptr) {
+    GuardedSourceError result;
+    auto code = statement ? mysql_stmt_errno(statement) : mysql_errno(raw);
+    if (!code) return result;
+    result.product = "mysql";
+    auto state = statement ? mysql_stmt_sqlstate(statement) : mysql_sqlstate(raw);
+    result.state = state && strlen(state)==5 ? state : "HY000";
+    result.code = std::to_string(code);
+    auto message = statement ? mysql_stmt_error(statement) : mysql_error(raw);
+    result.message = message ? message : "";
+    return result;
+}
+struct GuardedStatementError : public std::exception {
+    unsigned int code;
+    GuardedSourceError source;
+    string state;
+    GuardedStatementError(unsigned int code_p, GuardedSourceError source_p, string state_p)
+        : code(code_p), source(std::move(source_p)), state(std::move(state_p)) {}
+    const char *what() const noexcept override { return "guarded MySQL statement failed"; }
+};
 static unique_ptr<MySQLResult> Query(MySQLConnection &c,const string &sql,const vector<Value> &params={}) {
-    return c.Query(sql,params,MySQLResultStreaming::FORCE_MATERIALIZATION);
+    MySQLStatementPtr prepared(mysql_stmt_init(c.GetConn()), MySQLStatementDelete);
+    if (!prepared) {
+        auto code = mysql_errno(c.GetConn());
+        throw GuardedStatementError(code, SourceError(c.GetConn()), ErrorState(code));
+    }
+    if (mysql_stmt_prepare(prepared.get(), sql.c_str(), sql.size()) != 0) {
+        auto code = mysql_stmt_errno(prepared.get());
+        throw GuardedStatementError(code, SourceError(c.GetConn(), prepared.get()), ErrorState(code));
+    }
+    auto statement = make_uniq<MySQLStatement>(sql, prepared.release(), vector<MySQLField>());
+    try {
+        return c.Query(*statement, params, MySQLResultStreaming::FORCE_MATERIALIZATION);
+    } catch (...) {
+        if (auto *live_stmt = statement->get()) {
+            auto code = mysql_stmt_errno(live_stmt);
+            if (code != 0) {
+                throw GuardedStatementError(code, SourceError(c.GetConn(), live_stmt), ErrorState(code));
+            }
+        }
+        auto conn_code = mysql_errno(c.GetConn());
+        if (conn_code != 0) {
+            throw GuardedStatementError(conn_code, SourceError(c.GetConn()), ErrorState(conn_code));
+        }
+        throw;
+    }
 }
 static string Scalar(MySQLConnection &c,const string &sql,const vector<Value> &params={}) {
     auto r=Query(c,sql,params); if (!r->Next() || r->IsNull(0)) Reject(); auto v=r->GetString(0); if (r->Next()) Reject(); return v;
@@ -285,8 +336,21 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, boo
     vector<Value> args={Value(d.schema),Value(d.table)};
     auto table=Query(c,"SELECT TABLE_TYPE,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",args);
     if (!table->Next() || table->GetString(0)!="BASE TABLE" || table->GetString(1)!="InnoDB" || table->Next()) Reject();
-    auto id=Scalar(c, string("SELECT CAST(TABLE_ID AS CHAR) FROM information_schema.") +
-        (modern_innodb ? "INNODB_TABLES" : "INNODB_SYS_TABLES") + " WHERE NAME=CONCAT(?,'/',?)",args);
+    string id;
+    try {
+        id=Scalar(c, string("SELECT CAST(TABLE_ID AS CHAR) FROM information_schema.") +
+            (modern_innodb ? "INNODB_TABLES" : "INNODB_SYS_TABLES") + " WHERE NAME=CONCAT(?,'/',?)",args);
+    } catch (const GuardedStatementError &stmt_err) {
+        if (stmt_err.code != 1227) {
+            throw;
+        }
+        id=Scalar(c,
+            "SELECT CONCAT('table_meta:', TABLE_SCHEMA, '/', TABLE_NAME, ':', "
+            "COALESCE(DATE_FORMAT(CREATE_TIME, '%Y-%m-%d %H:%i:%s'), ''), ':', "
+            "COALESCE(CAST(VERSION AS CHAR), ''), ':', COALESCE(TABLE_COLLATION, '')) "
+            "FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",
+            args);
+    }
     // Foreign keys and CHECK constraints are source-enforced; they no longer
     // disable the whole table. Triggers and partitions retain separate
     // semantics and stay outside the guarded mutation contract.
@@ -339,25 +403,6 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, boo
         if (out.size()>1024*1024) Reject();
     }
     return out+"]}";
-}
-static string ErrorState(unsigned int code) {
-    switch(code) {case 1062:return "23505"; case 1048:case 1364:return "23502"; case 1264:case 1690:return "22003";
-    case 1292:return "22007"; case 1406:return "22001"; case 1213:return "40P01"; case 1205:return "55P03"; case 1142:case 1143:case 1227:case 1044:case 1045:return "42501";
-    case 1146:return "42P01"; case 1054:return "42703";
-    case 2002:case 2003:case 2006:case 2013:case 2055:return "08006";
-    default:return "HY000";}
-}
-static GuardedSourceError SourceError(MYSQL *raw, MYSQL_STMT *statement = nullptr) {
-    GuardedSourceError result;
-    auto code = statement ? mysql_stmt_errno(statement) : mysql_errno(raw);
-    if (!code) return result;
-    result.product = "mysql";
-    auto state = statement ? mysql_stmt_sqlstate(statement) : mysql_sqlstate(raw);
-    result.state = state && strlen(state)==5 ? state : "HY000";
-    result.code = std::to_string(code);
-    auto message = statement ? mysql_stmt_error(statement) : mysql_error(raw);
-    result.message = message ? message : "";
-    return result;
 }
 static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
     auto &state=in.global_state->Cast<State>(); if (state.done)return; state.done=true;
@@ -427,17 +472,26 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
             if (mysql_stmt_prepare(prepared.get(),d.sql.c_str(),d.sql.size())!=0) {source=SourceError(c.GetConn(),prepared.get());error=ErrorState(mysql_stmt_errno(prepared.get()));Reject();}
             auto statement=make_uniq<MySQLStatement>(d.sql,prepared.release(),vector<MySQLField>());
             if (mysql_stmt_field_count(statement->get())!=0 || mysql_stmt_param_count(statement->get())!=d.params.size()) Reject();
-            auto raw_statement=statement->get();
+            auto raw_statement = statement->get();
+            uint64_t insert_id = 0;
             sent=true;
             try {
                 auto result=c.Query(*statement,d.params,MySQLResultStreaming::FORCE_MATERIALIZATION);
                 affected=result->AffectedRows();
-            } catch (...) {source=SourceError(c.GetConn(),raw_statement);error=ErrorState(mysql_stmt_errno(raw_statement));throw;}
+                if (d.returning && d.returning_keys.empty()) {
+                    insert_id = mysql_stmt_insert_id(raw_statement);
+                }
+            } catch (...) {
+                auto *live_stmt = statement->get();
+                source = SourceError(c.GetConn(), live_stmt);
+                error = ErrorState(live_stmt ? mysql_stmt_errno(live_stmt) : mysql_errno(c.GetConn()));
+                throw;
+            }
             if (mysql_warning_count(c.GetConn())!=0) {error="01000";Reject();}
             if(d.returning) {
                 vector<Value> keys=d.returning_keys;
                 if(keys.empty()) {
-                    auto id=mysql_stmt_insert_id(raw_statement);
+                    auto id = insert_id;
                     if (d.returning_oid==1700) {
                         if(affected!=1 || id==0) Reject();
                         keys.push_back(Value::UBIGINT(static_cast<uint64_t>(id)));
@@ -473,6 +527,9 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
     } catch (const GuardRejection &rejection) {
         if (error.empty()) error = rejection.state;
         if (!sent && stage != "source_descriptor" && stage != "source_execute") stage = rejection.stage;
+    } catch (const GuardedStatementError &stmt_err) {
+        if (source.message.empty()) source = stmt_err.source;
+        if (error.empty()) error = ctx.IsInterrupted() ? "57014" : stmt_err.state;
     } catch (...) {
         if (source.message.empty() && pooled) source=SourceError(pooled.GetConnection().GetConn());
         if (error.empty()) error=ctx.IsInterrupted()?"57014":
