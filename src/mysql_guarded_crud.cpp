@@ -281,7 +281,7 @@ static CanonicalPGType Canonical(const string &data_type, const string &column_t
     return out;
 }
 
-static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb) {
+static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, bool mariadb) {
     vector<Value> args={Value(d.schema),Value(d.table)};
     auto table=Query(c,"SELECT TABLE_TYPE,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",args);
     if (!table->Next() || table->GetString(0)!="BASE TABLE" || table->GetString(1)!="InnoDB" || table->Next()) Reject();
@@ -297,7 +297,7 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb) {
     if (!create->Next()) Reject(); auto ddl=StableCreate(create->GetString(1));
     string out="{\"database\":"+Quote(d.schema)+",\"table\":"+Quote(d.table)+",\"table_id\":"+Quote(id)+",\"create_sql\":"+Quote(ddl)+",\"columns\":[";
     auto pk_count=Scalar(c,"SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME='PRIMARY'",args);
-    auto cols=Query(c,"SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,COALESCE(CHARACTER_SET_NAME,''),COALESCE(COLLATION_NAME,''),EXTRA,GENERATION_EXPRESSION,COLUMN_DEFAULT,COLUMN_KEY FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION LIMIT 4097",args);
+    auto cols=Query(c,"SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,COALESCE(CHARACTER_SET_NAME,''),COALESCE(COLLATION_NAME,''),COALESCE(EXTRA,''),COALESCE(GENERATION_EXPRESSION,''),COLUMN_DEFAULT,COALESCE(COLUMN_KEY,'') FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION LIMIT 4097",args);
     bool first=true;
     while(cols->Next()) {
         bool automatic=cols->GetString(6)=="auto_increment";
@@ -319,10 +319,13 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb) {
         // Literal defaults remain source semantics, never translated into SQL.
         // Generated/ON UPDATE expressions stay outside this contract. Older
         // MySQL versions do not mark CURRENT_TIMESTAMP DEFAULT_GENERATED.
-        if (!cols->IsNull(8) && (cols->GetString(1)=="datetime" || cols->GetString(1)=="timestamp") &&
+        // MariaDB 10.2.7+ returns literal 'NULL' in COLUMN_DEFAULT for nullable
+        // columns with no explicit default.
+        const bool has_default = !cols->IsNull(8) && !(mariadb && cols->GetString(8) == "NULL");
+        if (has_default && (dt=="datetime" || dt=="timestamp") &&
             StringUtil::Upper(cols->GetString(8)).find("CURRENT_TIMESTAMP")==0) Reject();
         if (!first) out+=","; first=false;
-        out+="{\"name\":"+Quote(cols->GetString(0))+",\"data_type\":"+Quote(cols->GetString(1))+",\"column_type\":"+Quote(cols->GetString(2))+",\"nullable\":"+(cols->GetString(3)=="YES"?"true":"false")+",\"charset\":"+Quote(cols->GetString(4))+",\"collation\":"+Quote(cols->GetString(5))+",\"has_default\":"+(!cols->IsNull(8)?"true":"false")+",\"auto_increment\":"+(automatic?"true":"false")+",\"single_column_primary_key\":"+(primary?"true":"false");
+        out+="{\"name\":"+Quote(cols->GetString(0))+",\"data_type\":"+Quote(cols->GetString(1))+",\"column_type\":"+Quote(cols->GetString(2))+",\"nullable\":"+(cols->GetString(3)=="YES"?"true":"false")+",\"charset\":"+Quote(cols->GetString(4))+",\"collation\":"+Quote(cols->GetString(5))+",\"has_default\":"+(has_default?"true":"false")+",\"auto_increment\":"+(automatic?"true":"false")+",\"single_column_primary_key\":"+(primary?"true":"false");
         if (generated) out+=",\"generated\":true";
         auto pg = Canonical(cols->GetString(1), cols->GetString(2), cols->GetString(4), cols->GetString(5));
         if (generated) { pg.supported=false; pg.reason="generated_column_not_writable"; }
@@ -400,12 +403,12 @@ static void Scan(ClientContext &ctx,TableFunctionInput &in,DataChunk &out) {
         c.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); c.Execute("START TRANSACTION");
         auto lock=Query(c,"SELECT * FROM "+MySQLUtils::WriteIdentifier(d.schema)+"."+MySQLUtils::WriteIdentifier(d.table)+" LIMIT 0 LOCK IN SHARE MODE");
         stage="source_metadata";
-        descriptor=Metadata(c,d,modern_innodb);
+        descriptor=Metadata(c,d,modern_innodb,mariadb);
         if (d.execute) {
             stage="source_descriptor";
             if (descriptor!=d.expected) {error="0A000";Reject();}
             if(d.returning) {
-                auto key=Query(c,"SELECT DATA_TYPE,EXTRA,COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=? AND COLUMN_KEY='PRI' AND IS_NULLABLE='NO' AND (SELECT COUNT(*) FROM information_schema.STATISTICS k WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.INDEX_NAME='PRIMARY')=1",{Value(d.schema),Value(d.table),Value(d.returning_name),Value(d.schema),Value(d.table)});
+                auto key=Query(c,"SELECT DATA_TYPE,COALESCE(EXTRA,''),COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=? AND COLUMN_KEY='PRI' AND IS_NULLABLE='NO' AND (SELECT COUNT(*) FROM information_schema.STATISTICS k WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.INDEX_NAME='PRIMARY')=1",{Value(d.schema),Value(d.table),Value(d.returning_name),Value(d.schema),Value(d.table)});
                 if(!key->Next()) Reject();auto type=key->GetString(0);automatic_key=key->GetString(1)=="auto_increment";auto col_type=key->GetString(2);
                 const bool key_unsigned=col_type.find("unsigned")!=string::npos;
                 const bool key_zerofill=col_type.find("zerofill")!=string::npos;
