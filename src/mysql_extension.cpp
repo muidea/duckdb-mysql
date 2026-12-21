@@ -3,6 +3,7 @@
 
 #include "mysql_connection_pool.hpp"
 #include "mysql_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "mysql_storage.hpp"
 #include "mysql_scanner_extension.hpp"
 #include "mysql_temporal_utils.hpp"
@@ -264,6 +265,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	MySQLQueryFunction query_function;
 	loader.RegisterFunction(query_function);
+	static auto bind_fn = +[](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+	                          vector<string> &names) -> unique_ptr<FunctionData> {
+		names = {"rows_fetched", "bytes_fetched"};
+		return_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		return make_uniq<FQEFetchMetricsBindData>("fqe_mysql_fetch_metrics");
+	};
+	RegisterFQEFetchMetricsFunction(loader, "mysql_fetch_metrics", bind_fn);
 
 	MySQLExplainFederatedFunction explain_federated_function;
 	loader.RegisterFunction(explain_federated_function);
