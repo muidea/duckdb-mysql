@@ -623,7 +623,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		// Pre-check InnoDB table scope & IF [NOT] EXISTS no-op conditions BEFORE acquiring table write locks.
 		const string scoped_table =
 		    (d.intent.action == "rename_index" || d.intent.action == "drop_index") ? d.intent.owner : d.intent.name;
-		if (d.intent.contract_version >= 3 && !scoped_table.empty()) {
+		if ((d.intent.contract_version >= 3 || (d.intent.action != "create_table" && !d.intent.conditional)) &&
+		    !scoped_table.empty()) {
 			CheckOrdinaryInnoDBTable(raw, d.intent.schema, scoped_table, error);
 		}
 		if (d.intent.conditional) {
@@ -739,7 +740,7 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		}
 		if (ctx.IsInterrupted())
 			throw InterruptException();
-		if (d.intent.contract_version >= 3 && !scoped_table.empty()) {
+		if ((d.intent.contract_version >= 3 || d.intent.action != "create_table") && !scoped_table.empty()) {
 			CheckOrdinaryInnoDBTable(raw, d.intent.schema, scoped_table, error);
 		}
 
