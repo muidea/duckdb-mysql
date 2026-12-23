@@ -105,6 +105,10 @@ static bool TryBuildOrderByClause(vector<BoundOrderByNode> &orders, LogicalOpera
                                   MySQLBindData &bind_data, string &out) {
 	vector<string> fragments;
 	for (auto &order : orders) {
+		if (order.expression && order.expression->return_type.id() == LogicalTypeId::VARCHAR) {
+			// Preserve PostgreSQL/DuckDB binary/codepoint string ordering over MySQL collation.
+			return false;
+		}
 		string col_name;
 		if (!TraceColumnToGet(*order.expression, child, get, bind_data, col_name)) {
 			return false;

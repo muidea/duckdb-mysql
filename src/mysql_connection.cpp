@@ -81,7 +81,7 @@ idx_t MySQLConnection::MySQLExecuteLocked(MYSQL_STMT *stmt, const string &query,
 	if (!prepared) {
 		int res_prepare = mysql_stmt_prepare(stmt, query.c_str(), query.size());
 		if (res_prepare != 0) {
-			throw IOException("%s", MySQLQueryErrorMessage(nullptr, stmt, "source_prepare", query));
+			throw IOException("%s", MySQLQueryErrorMessage(GetConn(), stmt, "source_prepare", query));
 		}
 	}
 
@@ -102,13 +102,13 @@ idx_t MySQLConnection::MySQLExecuteLocked(MYSQL_STMT *stmt, const string &query,
 		}
 		auto res_bind = mysql_stmt_bind_param(stmt, binds.data());
 		if (res_bind != 0) {
-			throw IOException("%s", MySQLQueryErrorMessage(nullptr, stmt, "source_bind", query));
+			throw IOException("%s", MySQLQueryErrorMessage(GetConn(), stmt, "source_bind", query));
 		}
 	}
 
 	int res_exec = mysql_stmt_execute(stmt);
 	if (res_exec != 0) {
-		throw IOException("%s", MySQLQueryErrorMessage(nullptr, stmt, "source_execute", query));
+		throw IOException("%s", MySQLQueryErrorMessage(GetConn(), stmt, "source_execute", query));
 	}
 
 	idx_t affected_rows = mysql_stmt_affected_rows(stmt);
@@ -117,12 +117,12 @@ idx_t MySQLConnection::MySQLExecuteLocked(MYSQL_STMT *stmt, const string &query,
 		bool btrue = true;
 		auto res_attr = mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &btrue);
 		if (res_attr != 0) {
-			throw IOException("%s", MySQLQueryErrorMessage(nullptr, stmt, "source_result", query));
+			throw IOException("%s", MySQLQueryErrorMessage(GetConn(), stmt, "source_result", query));
 		}
 
 		int res_store = mysql_stmt_store_result(stmt);
 		if (res_store != 0) {
-			throw IOException("%s", MySQLQueryErrorMessage(nullptr, stmt, "source_result", query));
+			throw IOException("%s", MySQLQueryErrorMessage(GetConn(), stmt, "source_result", query));
 		}
 	}
 
@@ -224,7 +224,7 @@ unique_ptr<MySQLStatement> MySQLConnection::Prepare(const string &query) {
 
 	int res_prepare = mysql_stmt_prepare(stmt.get(), query.c_str(), query.size());
 	if (res_prepare != 0) {
-		throw IOException("%s", MySQLQueryErrorMessage(nullptr, stmt.get(), "source_prepare", query));
+		throw IOException("%s", MySQLQueryErrorMessage(con, stmt.get(), "source_prepare", query));
 	}
 
 	vector<MySQLField> fields = MySQLField::ReadFields(query, stmt.get(), type_config);

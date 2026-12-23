@@ -167,8 +167,6 @@ bool MySQLResult::FetchNext() {
 	if (res == 1) {
 		auto diagnostic = MySQLQueryErrorMessage(source_connection ? source_connection->connection : nullptr,
 		                                         stmt.get(), "source_fetch", query);
-		fprintf(stderr, "FQE_MYSQL_FETCH_FAILURE rc=%d streaming=%d connection_id=%lu diagnostic=%s\n", res,
-		        int(streaming), connection_id, diagnostic.c_str());
 		throw IOException("%s", diagnostic);
 	}
 
