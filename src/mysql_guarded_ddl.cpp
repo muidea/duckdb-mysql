@@ -598,7 +598,7 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 			error = "0A000";
 			throw IOException("DDL descending index key is unavailable on this server version");
 		}
-		if (Scalar(raw, "SELECT CAST((@@read_only<>0) AS CHAR)") != "0" || SessionReadOnly(raw) != "0") {
+		if (Scalar(raw, "SELECT CASE WHEN @@read_only<>0 THEN '1' ELSE '0' END") != "0" || SessionReadOnly(raw) != "0") {
 			error = "25006";
 			throw IOException("DDL source read only");
 		}
@@ -617,7 +617,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		                                : ((d.intent.action == "rename_index" || d.intent.action == "drop_index")
 		                                       ? d.intent.owner
 		                                       : d.intent.name);
-		if (d.intent.contract_version >= 3 && !scoped_table.empty()) {
+		if ((d.intent.contract_version >= 3 || (d.intent.action != "create_table" && !d.intent.conditional)) &&
+		    !scoped_table.empty()) {
 			CheckOrdinaryInnoDBTable(raw, d.intent.schema, scoped_table, error);
 		}
 		if (d.intent.conditional) {
@@ -735,7 +736,7 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		}
 		if (ctx.IsInterrupted())
 			throw InterruptException();
-		if (d.intent.contract_version >= 3 && !scoped_table.empty()) {
+		if ((d.intent.contract_version >= 3 || d.intent.action != "create_table") && !scoped_table.empty()) {
 			CheckOrdinaryInnoDBTable(raw, d.intent.schema, scoped_table, error);
 		}
 

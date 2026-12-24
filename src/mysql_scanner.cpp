@@ -1,4 +1,5 @@
 #include "duckdb.hpp"
+#include "fqe_fetch_metrics.hpp"
 
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
@@ -654,6 +655,7 @@ static void MySQLScan(ClientContext &context, TableFunctionInput &data, DataChun
 
 		DataChunk &res_chunk = gstate.result->NextChunk();
 		gstate.total_rows_fetched += res_chunk.size();
+		FQERecordFetchMetrics(context, "fqe_mysql_fetch_metrics", res_chunk);
 		D_ASSERT(output.ColumnCount() == res_chunk.ColumnCount());
 		string error;
 		for (idx_t c = 0; c < output.ColumnCount(); c++) {
