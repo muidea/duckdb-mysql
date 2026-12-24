@@ -726,8 +726,9 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 		auto &topn = op->Cast<LogicalTopN>();
 		LogicalGet *get = nullptr;
 		MySQLBindData *bind_data = nullptr;
-		if (FindMySQLGet(*op->children[0], get, bind_data) && bind_data->limit.empty() &&
-		    bind_data->order_by_clause.empty() && CanPushAllMySQLFilters(*get, *bind_data)) {
+		if (FindMySQLGet(*op->children[0], get, bind_data) && HasSafeIntermediateProjections(*op->children[0]) &&
+		    bind_data->limit.empty() && bind_data->order_by_clause.empty() &&
+		    CanPushAllMySQLFilters(*get, *bind_data)) {
 			string order_clause;
 			if (TryBuildOrderByClause(topn.orders, *op->children[0], *get, *bind_data, order_clause)) {
 				bind_data->order_by_clause = order_clause;
@@ -767,6 +768,10 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_LIMIT) {
 		auto &limit = op->Cast<LogicalLimit>();
+		if (!HasSafeIntermediateProjections(*op->children[0])) {
+			OptimizeOrderByAndLimit(context, op->children[0]);
+			return;
+		}
 		reference<LogicalOperator> child = *op->children[0];
 		while (child.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
 			child = *child.get().children[0];
