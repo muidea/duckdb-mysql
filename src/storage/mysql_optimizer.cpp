@@ -315,7 +315,7 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 		if (!TraceBindingToMySQLColumn(col_ref.binding, aggr_child, get, bind_data, col_name, col_type)) {
 			return false;
 		}
-		if (col_type != col_ref.return_type) {
+		if (col_type != col_ref.return_type || col_type.id() == LogicalTypeId::VARCHAR) {
 			return false;
 		}
 		string quoted = MySQLUtils::WriteIdentifier(col_name);
@@ -363,10 +363,10 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 			} else {
 				return false;
 			}
-			if (func_upper == "SUM" && col_type.id() == LogicalTypeId::DECIMAL) {
+			if ((func_upper == "SUM" || func_upper == "AVG") && col_type.id() == LogicalTypeId::DECIMAL) {
 				return false;
 			}
-			if (func_upper == "AVG" && col_type.id() == LogicalTypeId::DECIMAL) {
+			if ((func_upper == "MIN" || func_upper == "MAX") && col_type.id() == LogicalTypeId::VARCHAR) {
 				return false;
 			}
 			string agg_sql = func_upper + "(" + quoted_col + ")";
@@ -387,8 +387,12 @@ static bool TryPushAggregateToMySQL(LogicalAggregate &aggr, LogicalOperator &agg
 
 	string where_clause;
 	if (!get.table_filters.filters.empty()) {
+		const auto &col_ids = get.GetColumnIds();
 		for (auto &entry : get.table_filters.filters) {
-			auto table_col_idx = entry.first;
+			if (entry.first >= col_ids.size() || col_ids[entry.first].IsRowIdColumn()) {
+				return false;
+			}
+			auto table_col_idx = col_ids[entry.first].GetPrimaryIndex();
 			if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID || table_col_idx >= bind_data.names.size()) {
 				return false;
 			}
@@ -497,9 +501,13 @@ static void OptimizeAggregates(ClientContext *context, unique_ptr<LogicalOperato
 						MySQLTableStats cached_filter_stats;
 						if (catalog.GetStatsCache().GetTableStats(bind_data->table.schema.name, bind_data->table.name,
 						                                          cached_filter_stats)) {
+							const auto &col_ids = get->GetColumnIds();
 							for (const auto &entry : get->table_filters.filters) {
-								column_t col_idx = entry.first;
-								if (col_idx >= bind_data->names.size()) {
+								if (entry.first >= col_ids.size() || col_ids[entry.first].IsRowIdColumn()) {
+									continue;
+								}
+								column_t col_idx = col_ids[entry.first].GetPrimaryIndex();
+								if (col_idx == COLUMN_IDENTIFIER_ROW_ID || col_idx >= bind_data->names.size()) {
 									continue;
 								}
 								const string &col_name = bind_data->names[col_idx];
@@ -619,21 +627,42 @@ static void PruneProjectionLayer(LogicalProjection &proj, const unordered_set<id
 	}
 }
 
-static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &get,
+static bool PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &get,
                                             const vector<idx_t> &projection_map) {
 	if (child.type == LogicalOperatorType::LOGICAL_GET) {
+		if (!get.projection_ids.empty()) {
+			return false;
+		}
 		auto &column_ids = get.GetColumnIds();
+		unordered_map<idx_t, idx_t> old_to_new;
 		vector<ColumnIndex> new_ids;
+		new_ids.reserve(projection_map.size());
 		for (auto idx : projection_map) {
+			if (idx >= column_ids.size()) {
+				return false;
+			}
+			old_to_new.emplace(idx, new_ids.size());
 			new_ids.push_back(column_ids[idx]);
+		}
+		for (const auto &entry : get.table_filters.filters) {
+			if (old_to_new.find(entry.first) == old_to_new.end()) {
+				return false;
+			}
+		}
+		if (!get.table_filters.filters.empty()) {
+			TableFilterSet remapped_filters;
+			for (auto &entry : get.table_filters.filters) {
+				remapped_filters.filters[old_to_new[entry.first]] = std::move(entry.second);
+			}
+			get.table_filters.filters = std::move(remapped_filters.filters);
 		}
 		get.SetColumnIds(std::move(new_ids));
 		get.projection_ids.clear();
-		return;
+		return true;
 	}
 
 	if (child.type != LogicalOperatorType::LOGICAL_PROJECTION) {
-		return;
+		return false;
 	}
 
 	vector<LogicalProjection *> proj_chain;
@@ -646,11 +675,19 @@ static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &
 		current = *current.get().children[0];
 	}
 
-	if (proj_chain.size() < 2) {
-		return;
+	auto &top_proj = *proj_chain[0];
+	if (!projection_map.empty()) {
+		vector<unique_ptr<Expression>> projected;
+		projected.reserve(projection_map.size());
+		for (auto idx : projection_map) {
+			if (idx >= top_proj.expressions.size()) {
+				return false;
+			}
+			projected.push_back(top_proj.expressions[idx]->Copy());
+		}
+		top_proj.expressions = std::move(projected);
 	}
 
-	auto &top_proj = *proj_chain[0];
 	vector<LogicalProjection *> above_projs;
 	above_projs.push_back(&top_proj);
 
@@ -669,6 +706,10 @@ static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &
 		above_projs.push_back(&curr_proj);
 	}
 
+	if (!get.projection_ids.empty()) {
+		return true;
+	}
+
 	auto &bottom_proj = *proj_chain.back();
 	unordered_set<idx_t> get_referenced;
 	for (auto &expr : bottom_proj.expressions) {
@@ -676,6 +717,11 @@ static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &
 	}
 
 	auto &column_ids = get.GetColumnIds();
+	for (const auto &entry : get.table_filters.filters) {
+		if (entry.first < column_ids.size()) {
+			get_referenced.insert(entry.first);
+		}
+	}
 	if (get_referenced.size() < column_ids.size()) {
 		vector<ColumnIndex> new_ids;
 		unordered_map<idx_t, idx_t> get_old_to_new;
@@ -684,6 +730,16 @@ static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &
 				get_old_to_new[i] = new_ids.size();
 				new_ids.push_back(column_ids[i]);
 			}
+		}
+		if (!get.table_filters.filters.empty()) {
+			TableFilterSet remapped_filters;
+			for (auto &entry : get.table_filters.filters) {
+				auto it = get_old_to_new.find(entry.first);
+				if (it != get_old_to_new.end()) {
+					remapped_filters.filters[it->second] = std::move(entry.second);
+				}
+			}
+			get.table_filters.filters = std::move(remapped_filters.filters);
 		}
 		get.SetColumnIds(std::move(new_ids));
 		get.projection_ids.clear();
@@ -694,11 +750,16 @@ static void PruneColumnsAfterOrderByRemoval(LogicalOperator &child, LogicalGet &
 			}
 		}
 	}
+	return true;
 }
 
 static bool CanPushAllMySQLFilters(LogicalGet &get, const MySQLBindData &bind_data) {
+	const auto &col_ids = get.GetColumnIds();
 	for (auto &entry : get.table_filters.filters) {
-		auto table_col_idx = entry.first;
+		if (entry.first >= col_ids.size() || col_ids[entry.first].IsRowIdColumn()) {
+			return false;
+		}
+		auto table_col_idx = col_ids[entry.first].GetPrimaryIndex();
 		if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID || table_col_idx >= bind_data.names.size()) {
 			return false;
 		}
@@ -711,12 +772,12 @@ static bool CanPushAllMySQLFilters(LogicalGet &get, const MySQLBindData &bind_da
 	return true;
 }
 
-void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator> &op) {
+void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator> &op, bool is_root = true) {
 	Value order_enabled_val;
 	if (context && context->TryGetCurrentSetting("mysql_order_pushdown_enabled", order_enabled_val)) {
 		if (!BooleanValue::Get(order_enabled_val)) {
 			for (auto &child : op->children) {
-				OptimizeOrderByAndLimit(context, child);
+				OptimizeOrderByAndLimit(context, child, false);
 			}
 			return;
 		}
@@ -741,7 +802,7 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 			}
 		}
 		for (auto &child : op->children) {
-			OptimizeOrderByAndLimit(context, child);
+			OptimizeOrderByAndLimit(context, child, false);
 		}
 		return;
 	}
@@ -750,26 +811,31 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 		LogicalGet *get = nullptr;
 		MySQLBindData *bind_data = nullptr;
 		if (FindMySQLGet(*op->children[0], get, bind_data) && bind_data->order_by_clause.empty() &&
-		    bind_data->limit.empty() && !(bind_data->has_aggregate_pushdown && !order.projection_map.empty())) {
+		    bind_data->limit.empty() && !(bind_data->has_aggregate_pushdown && !order.projection_map.empty()) &&
+		    (is_root || order.projection_map.empty())) {
 			string order_clause;
 			if (TryBuildOrderByClause(order.orders, *op->children[0], *get, *bind_data, order_clause)) {
-				bind_data->order_by_clause = order_clause;
-				if (!order.projection_map.empty()) {
-					PruneColumnsAfterOrderByRemoval(*op->children[0], *get, order.projection_map);
+				if (!order.projection_map.empty() &&
+				    !PruneColumnsAfterOrderByRemoval(*op->children[0], *get, order.projection_map)) {
+					for (auto &child : op->children) {
+						OptimizeOrderByAndLimit(context, child, false);
+					}
+					return;
 				}
+				bind_data->order_by_clause = order_clause;
 				op = std::move(op->children[0]);
 				return;
 			}
 		}
 		for (auto &child : op->children) {
-			OptimizeOrderByAndLimit(context, child);
+			OptimizeOrderByAndLimit(context, child, false);
 		}
 		return;
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_LIMIT) {
 		auto &limit = op->Cast<LogicalLimit>();
 		if (!HasSafeIntermediateProjections(*op->children[0])) {
-			OptimizeOrderByAndLimit(context, op->children[0]);
+			OptimizeOrderByAndLimit(context, op->children[0], false);
 			return;
 		}
 		reference<LogicalOperator> child = *op->children[0];
@@ -777,7 +843,7 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 			child = *child.get().children[0];
 		}
 		if (child.get().type != LogicalOperatorType::LOGICAL_GET) {
-			OptimizeOrderByAndLimit(context, op->children[0]);
+			OptimizeOrderByAndLimit(context, op->children[0], false);
 			return;
 		}
 		auto &get = child.get().Cast<LogicalGet>();
@@ -803,13 +869,13 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 		}
 		auto &bind_data = get.bind_data->Cast<MySQLBindData>();
 		if (!bind_data.limit.empty() || !CanPushAllMySQLFilters(get, bind_data)) {
-			OptimizeOrderByAndLimit(context, op->children[0]);
+			OptimizeOrderByAndLimit(context, op->children[0], false);
 			return;
 		}
 		bool has_limit = (limit.limit_val.Type() != LimitNodeType::UNSET);
 		bool has_offset = (limit.offset_val.Type() != LimitNodeType::UNSET);
 		if (!has_limit && has_offset) {
-			OptimizeOrderByAndLimit(context, op->children[0]);
+			OptimizeOrderByAndLimit(context, op->children[0], false);
 			return;
 		}
 		if (has_limit) {
@@ -822,7 +888,7 @@ void OptimizeOrderByAndLimit(ClientContext *context, unique_ptr<LogicalOperator>
 		return;
 	}
 	for (auto &child : op->children) {
-		OptimizeOrderByAndLimit(context, child);
+		OptimizeOrderByAndLimit(context, child, false);
 	}
 }
 

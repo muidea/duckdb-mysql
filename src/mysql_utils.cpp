@@ -2,6 +2,7 @@
 #include "mysql_temporal_utils.hpp"
 #include "mysql_utils.hpp"
 
+#include <cmath>
 #include <tuple>
 
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -381,6 +382,22 @@ static string TransformBlobToMySQL(const string &val) {
 bool MySQLUtils::TryTransformConstant(const Value &val, string &out) {
 	if (val.IsNull()) {
 		out = "NULL";
+		return true;
+	}
+	if (val.type().id() == LogicalTypeId::FLOAT) {
+		if (!std::isfinite(FloatValue::Get(val))) {
+			out.clear();
+			return false;
+		}
+		out = val.ToSQLString();
+		return true;
+	}
+	if (val.type().id() == LogicalTypeId::DOUBLE) {
+		if (!std::isfinite(DoubleValue::Get(val))) {
+			out.clear();
+			return false;
+		}
+		out = val.ToSQLString();
 		return true;
 	}
 	if (val.type().IsNumeric() || val.type().id() == LogicalTypeId::BOOLEAN) {

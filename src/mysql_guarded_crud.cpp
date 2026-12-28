@@ -75,9 +75,11 @@ static unique_ptr<FunctionData> Bind(ClientContext &ctx, TableFunctionBindInput 
     return std::move(data);
 }
 static string ErrorState(unsigned int code) {
-    switch(code) {case 1062:return "23505"; case 1048:case 1364:return "23502"; case 1264:case 1690:return "22003";
-    case 1292:return "22007"; case 1406:return "22001"; case 1213:return "40P01"; case 1205:return "55P03"; case 1142:case 1143:case 1227:case 1044:case 1045:return "42501";
-    case 1146:return "42P01"; case 1054:return "42703";
+    switch(code) {case 1062:return "23505"; case 1048:case 1364:return "23502"; case 1451:case 1452:return "23503"; case 3819:case 4025:return "23514";
+    case 1264:case 1690:return "22003"; case 1265:case 1366:return "22P02"; case 1365:return "22012";
+    case 1292:return "22007"; case 1406:return "22001"; case 1213:return "40P01"; case 1205:return "55P03";
+    case 1045:return "28P01"; case 1142:case 1143:case 1227:case 1044:return "42501";
+    case 1050:return "42P07"; case 1064:return "42601"; case 1146:return "42P01"; case 1054:return "42703";
     case 2002:case 2003:case 2006:case 2013:case 2055:return "08006";
     default:return "HY000";}
 }
@@ -351,15 +353,32 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, boo
             "FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",
             args);
     }
-    // Foreign keys and CHECK constraints are source-enforced; they no longer
-    // disable the whole table. Triggers and partitions retain separate
-    // semantics and stay outside the guarded mutation contract.
-    auto features=Scalar(c,"SELECT CAST((SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE=?) + (SELECT COUNT(*) FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND PARTITION_NAME IS NOT NULL) AS CHAR)",
-        {Value(d.schema),Value(d.table),Value(d.schema),Value(d.table)});
+    // Ordinary CHECK constraints and non-cascading foreign keys (NO ACTION /
+    // RESTRICT) are source-enforced. Reject cascading FKs (both outgoing and
+    // incoming), NOT ENFORCED CHECK constraints (when exposed), triggers, and
+    // partitions outside the guarded mutation contract.
+    auto features=Scalar(c,"SELECT CAST((SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE=?) + (SELECT COUNT(*) FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND PARTITION_NAME IS NOT NULL) + (SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE ((CONSTRAINT_SCHEMA=? AND TABLE_NAME=?) OR (UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?)) AND (UPPER(COALESCE(UPDATE_RULE,'')) NOT IN ('NO ACTION','RESTRICT') OR UPPER(COALESCE(DELETE_RULE,'')) NOT IN ('NO ACTION','RESTRICT'))) AS CHAR)",
+        {Value(d.schema),Value(d.table),Value(d.schema),Value(d.table),Value(d.schema),Value(d.table),Value(d.schema),Value(d.table)});
     if (features!="0") Reject();
+    auto has_enforced=Scalar(c,"SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='information_schema' AND TABLE_NAME='TABLE_CONSTRAINTS' AND COLUMN_NAME='ENFORCED'",{});
+    if (has_enforced!="0") {
+        auto not_enforced=Scalar(c,"SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE='CHECK' AND UPPER(COALESCE(ENFORCED,''))<>'YES'",args);
+        if (not_enforced!="0") Reject();
+    }
+    auto incoming_fk_rows=Query(c,"SELECT CONSTRAINT_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,UPDATE_RULE,DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? ORDER BY CONSTRAINT_SCHEMA,TABLE_NAME,CONSTRAINT_NAME",
+        {Value(d.schema),Value(d.table)});
+    string incoming_fks_json="[";
+    bool first_fk=true;
+    while(incoming_fk_rows->Next()) {
+        if (!first_fk) incoming_fks_json+=",";
+        first_fk=false;
+        incoming_fks_json+="{\"schema\":"+Quote(incoming_fk_rows->GetString(0))+",\"table\":"+Quote(incoming_fk_rows->GetString(1))+",\"name\":"+Quote(incoming_fk_rows->GetString(2))+",\"update_rule\":"+Quote(incoming_fk_rows->GetString(3))+",\"delete_rule\":"+Quote(incoming_fk_rows->GetString(4))+"}";
+        if (incoming_fks_json.size()>262144) Reject();
+    }
+    incoming_fks_json+="]";
     auto create=Query(c,"SHOW CREATE TABLE "+MySQLUtils::WriteIdentifier(d.schema)+"."+MySQLUtils::WriteIdentifier(d.table));
     if (!create->Next()) Reject(); auto ddl=StableCreate(create->GetString(1));
-    string out="{\"database\":"+Quote(d.schema)+",\"table\":"+Quote(d.table)+",\"table_id\":"+Quote(id)+",\"create_sql\":"+Quote(ddl)+",\"columns\":[";
+    string out="{\"database\":"+Quote(d.schema)+",\"table\":"+Quote(d.table)+",\"table_id\":"+Quote(id)+",\"create_sql\":"+Quote(ddl)+",\"incoming_fks\":"+incoming_fks_json+",\"columns\":[";
     auto pk_count=Scalar(c,"SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME='PRIMARY'",args);
     auto cols=Query(c,"SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,COALESCE(CHARACTER_SET_NAME,''),COALESCE(COLLATION_NAME,''),COALESCE(EXTRA,''),COALESCE(GENERATION_EXPRESSION,''),COLUMN_DEFAULT,COALESCE(COLUMN_KEY,'') FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION LIMIT 4097",args);
     bool first=true;
