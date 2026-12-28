@@ -389,6 +389,11 @@ static bool IndexExists(MYSQL *raw, const string &schema, const string &table, c
 	                       " AND LOWER(INDEX_NAME)=LOWER(" + MetadataLiteral(index_name) + ")") != "0";
 }
 
+static bool HasGenerationExpressionColumn(MYSQL *raw) {
+	return Scalar(raw, "SELECT count(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='information_schema' "
+	                   "AND TABLE_NAME='COLUMNS' AND COLUMN_NAME='GENERATION_EXPRESSION'") == "1";
+}
+
 static void CheckColumnDependencies(MYSQL *raw, const string &schema, const string &table,
                                     const string &canonical_column, bool is_alter_type, string &error) {
 	const auto pred = "TABLE_SCHEMA=" + MetadataLiteral(schema) + " AND TABLE_NAME=" + MetadataLiteral(table);
@@ -444,27 +449,43 @@ static void CheckColumnDependencies(MYSQL *raw, const string &schema, const stri
 		error = "2BP01";
 		throw IOException("DDL column table has trigger dependencies");
 	}
-	auto gen_others = ColumnValues(raw, "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE " + pred +
-	                                        " AND GENERATION_EXPRESSION <> '' AND BINARY COLUMN_NAME <> BINARY " +
-	                                        MetadataLiteral(canonical_column));
-	for (const auto &gex : gen_others) {
-		if (ClauseMentionsIdentifier(gex, canonical_column)) {
-			error = "2BP01";
-			throw IOException("DDL column has generated column dependencies");
+	const bool has_gen_expr = HasGenerationExpressionColumn(raw);
+	if (has_gen_expr) {
+		auto gen_others = ColumnValues(raw, "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE " +
+		                                        pred + " AND GENERATION_EXPRESSION <> '' AND BINARY COLUMN_NAME <> BINARY " +
+		                                        MetadataLiteral(canonical_column));
+		for (const auto &gex : gen_others) {
+			if (ClauseMentionsIdentifier(gex, canonical_column)) {
+				error = "2BP01";
+				throw IOException("DDL column has generated column dependencies");
+			}
 		}
 	}
 	if (is_alter_type) {
-		auto extra = StringUtil::Lower(
-		    Scalar(raw, "SELECT CONCAT(COALESCE(EXTRA,''),'|',COALESCE(GENERATION_EXPRESSION,'')) "
-		                "FROM information_schema.COLUMNS WHERE " +
-		                    pred + " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column)));
-		if (extra.find("auto_increment") != string::npos || extra.back() != '|') {
-			error = "0A000";
-			throw IOException("DDL cannot alter identity or generated column type");
+		if (has_gen_expr) {
+			auto extra = StringUtil::Lower(
+			    Scalar(raw, "SELECT CONCAT(COALESCE(EXTRA,''),'|',COALESCE(GENERATION_EXPRESSION,'')) "
+			                "FROM information_schema.COLUMNS WHERE " +
+			                    pred + " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column)));
+			if (extra.find("auto_increment") != string::npos || extra.back() != '|') {
+				error = "0A000";
+				throw IOException("DDL cannot alter identity or generated column type");
+			}
+		} else {
+			auto extra = StringUtil::Lower(
+			    Scalar(raw, "SELECT COALESCE(EXTRA,'') FROM information_schema.COLUMNS WHERE " + pred +
+			                    " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column)));
+			if (extra.find("auto_increment") != string::npos) {
+				error = "0A000";
+				throw IOException("DDL cannot alter identity or generated column type");
+			}
 		}
 	} else {
-		auto gen_self = Scalar(raw, "SELECT COALESCE(GENERATION_EXPRESSION,'') FROM information_schema.COLUMNS WHERE " +
-		                                pred + " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column));
+		string gen_self;
+		if (has_gen_expr) {
+			gen_self = Scalar(raw, "SELECT COALESCE(GENERATION_EXPRESSION,'') FROM information_schema.COLUMNS WHERE " +
+			                           pred + " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column));
+		}
 		auto extra_self = StringUtil::Lower(
 		    Scalar(raw, "SELECT COALESCE(EXTRA,'') FROM information_schema.COLUMNS WHERE " + pred +
 		                    " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column)));
@@ -567,7 +588,9 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		deadline = make_uniq<GuardedCRUDDeadline>(ctx, mysql_get_socket(raw), long_timeout ? 120 : 30);
 		if (raw->server_status & SERVER_STATUS_IN_TRANS)
 			throw IOException("DDL session is not idle");
-		if (mysql_reset_connection(raw))
+		const unsigned long server_ver = mysql_get_server_version(raw);
+		const bool supports_reset = mariadb ? (server_ver >= 100204) : (server_ver >= 50703);
+		if (supports_reset && mysql_reset_connection(raw))
 			throw IOException("DDL session reset failed");
 		auto version = Scalar(raw, "SELECT VERSION()");
 		auto comment = Scalar(raw, "SELECT @@version_comment");
@@ -752,11 +775,14 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 			canonical_column = ResolveColumn(raw, target, d.intent.column_name);
 			definition = MySQLRenameDefinition::Parse(ShowCreate(raw, target), d.intent.name);
 			auto execution_definition = definition;
+			const bool has_gen_expr = HasGenerationExpressionColumn(raw);
 			const auto properties = Scalar(
 			    raw,
 			    "SELECT CONCAT(COALESCE(CHARACTER_SET_NAME,'binary'),':',DATA_TYPE,':',"
-			    "IF(COLUMN_DEFAULT IS NULL,'0','1'),':',IF(GENERATION_EXPRESSION='','0','1'),':',IS_NULLABLE) "
-			    "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=" +
+			    "IF(COLUMN_DEFAULT IS NULL,'0','1'),':'," +
+			        string(has_gen_expr ? "IF(GENERATION_EXPRESSION='','0','1')" : "'0'") +
+			        ",':',IS_NULLABLE) "
+			        "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=" +
 			        MetadataLiteral(d.intent.schema) + " AND TABLE_NAME=" + MetadataLiteral(d.intent.name) +
 			        " AND BINARY COLUMN_NAME=BINARY " + MetadataLiteral(canonical_column));
 			auto parts = StringUtil::Split(properties, ':');

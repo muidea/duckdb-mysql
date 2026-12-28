@@ -380,7 +380,9 @@ static string Metadata(MySQLConnection &c,const Data &d, bool modern_innodb, boo
     if (!create->Next()) Reject(); auto ddl=StableCreate(create->GetString(1));
     string out="{\"database\":"+Quote(d.schema)+",\"table\":"+Quote(d.table)+",\"table_id\":"+Quote(id)+",\"create_sql\":"+Quote(ddl)+",\"incoming_fks\":"+incoming_fks_json+",\"columns\":[";
     auto pk_count=Scalar(c,"SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME='PRIMARY'",args);
-    auto cols=Query(c,"SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,COALESCE(CHARACTER_SET_NAME,''),COALESCE(COLLATION_NAME,''),COALESCE(EXTRA,''),COALESCE(GENERATION_EXPRESSION,''),COLUMN_DEFAULT,COALESCE(COLUMN_KEY,'') FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION LIMIT 4097",args);
+    auto has_gen_expr=Scalar(c,"SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='information_schema' AND TABLE_NAME='COLUMNS' AND COLUMN_NAME='GENERATION_EXPRESSION'",{});
+    const string gen_expr_col=(has_gen_expr!="0")?"COALESCE(GENERATION_EXPRESSION,'')":"''";
+    auto cols=Query(c,"SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,COALESCE(CHARACTER_SET_NAME,''),COALESCE(COLLATION_NAME,''),COALESCE(EXTRA,''),"+gen_expr_col+",COLUMN_DEFAULT,COALESCE(COLUMN_KEY,'') FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION LIMIT 4097",args);
     bool first=true;
     while(cols->Next()) {
         bool automatic=cols->GetString(6)=="auto_increment";
