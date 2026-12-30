@@ -11,6 +11,7 @@
 #include "dbconnector/pool.hpp"
 
 #include "mysql_connection.hpp"
+#include "mysql_utils.hpp"
 #include "network_calibration.hpp"
 
 namespace duckdb {
@@ -43,6 +44,7 @@ private:
 
 	const string connection_string;
 	const string attach_path;
+	MySQLConnectionParameters connection_params;
 	MySQLTypeConfig type_config;
 	//! Lock order: pool_lock (base) before calibration_lock. Never acquire pool_lock while holding calibration_lock.
 	mutable mutex calibration_lock;

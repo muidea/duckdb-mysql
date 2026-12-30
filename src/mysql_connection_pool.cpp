@@ -17,6 +17,7 @@ MySQLConnectionPool::MySQLConnectionPool(ClientContext &context, string connecti
       connection_string(std::move(connection_string_p)), attach_path(std::move(attach_path_p)),
       type_config(MySQLTypeConfig(context)),
       skip_network_calibration(ReadBooleanOption(context, "mysql_skip_network_calibration", false)) {
+	std::tie(connection_params, std::ignore) = MySQLUtils::ParseConnectionParameters(this->connection_string);
 }
 
 MySQLConnectionPool::~MySQLConnectionPool() = default;
@@ -59,11 +60,27 @@ void MySQLConnectionPool::ResetConnection(MySQLConnection &conn) {
 	MYSQL *mysql_conn = conn.GetConn();
 
 #if defined(MARIADB_VERSION_ID) || (defined(MYSQL_VERSION_ID) && MYSQL_VERSION_ID >= 50703)
-	if (mysql_reset_connection(mysql_conn) != 0) {
-		throw IOException("%s", MySQLQueryErrorMessage(mysql_conn, nullptr, "source_connect"));
+	const char *server_info = mysql_get_server_info(mysql_conn);
+	const bool is_mariadb = server_info != nullptr && strstr(server_info, "MariaDB") != nullptr;
+	const unsigned long server_ver = mysql_get_server_version(mysql_conn);
+	const bool supports_reset = is_mariadb ? (server_ver >= 100204) : (server_ver >= 50703);
+	if (supports_reset) {
+		if (mysql_reset_connection(mysql_conn) != 0) {
+			throw IOException("%s", MySQLQueryErrorMessage(mysql_conn, nullptr, "source_connect"));
+		}
+	} else {
+		const char *user = connection_params.user.empty() ? nullptr : connection_params.user.c_str();
+		const char *passwd = connection_params.passwd.empty() ? nullptr : connection_params.passwd.c_str();
+		const char *db = connection_params.db.empty() ? nullptr : connection_params.db.c_str();
+		if (mysql_change_user(mysql_conn, user, passwd, db) != 0) {
+			throw IOException("%s", MySQLQueryErrorMessage(mysql_conn, nullptr, "source_connect"));
+		}
 	}
 #else
-	if (mysql_change_user(mysql_conn, nullptr, nullptr, nullptr) != 0) {
+	const char *user = connection_params.user.empty() ? nullptr : connection_params.user.c_str();
+	const char *passwd = connection_params.passwd.empty() ? nullptr : connection_params.passwd.c_str();
+	const char *db = connection_params.db.empty() ? nullptr : connection_params.db.c_str();
+	if (mysql_change_user(mysql_conn, user, passwd, db) != 0) {
 		throw IOException("%s", MySQLQueryErrorMessage(mysql_conn, nullptr, "source_connect"));
 	}
 #endif
